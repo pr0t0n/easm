@@ -81,6 +81,27 @@ def _candidate_endpoints(urls: list[str]) -> list[str]:
     return out
 
 
+def _fetch_limited(client: httpx.Client, url: str, headers: dict, max_redirects: int = 5) -> httpx.Response | None:
+    """GET seguindo redirects MANUALMENTE até max_redirects. Em loop de redirect
+    (hosts homolog), devolve a última resposta em vez de abortar — sem isso o
+    probe pulava silenciosamente TODO o host (except continue)."""
+    current, redirects = url, 0
+    while True:
+        try:
+            r = client.get(current, headers=headers)
+        except Exception:
+            return None
+        if r.is_redirect and redirects < max_redirects:
+            location = r.headers.get("location") or ""
+            if not location:
+                return r
+            from urllib.parse import urljoin
+            current = urljoin(current, location)
+            redirects += 1
+            continue
+        return r
+
+
 def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict:
     """Testa NoSQLi nos endpoints com parâmetro. Read-only."""
     auth = {k: v for k, v in (auth_headers or {}).items() if v}
@@ -92,10 +113,12 @@ def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict
         return result
 
     try:
-        with httpx.Client(timeout=_TIMEOUT, follow_redirects=True, verify=False) as c:
+        with httpx.Client(timeout=_TIMEOUT, follow_redirects=False, verify=False) as c:
             for url in cands:
                 try:
-                    base = c.get(url, headers=ua)
+                    base = _fetch_limited(c, url, ua)
+                    if base is None:
+                        continue
                 except Exception:
                     continue
                 base_len = len(base.text or "")
@@ -105,7 +128,9 @@ def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict
                         break
                     result["attempts"] += 1
                     try:
-                        r = c.get(inj, headers=ua)
+                        r = _fetch_limited(c, inj, ua)
+                        if r is None:
+                            continue
                     except Exception:
                         continue
                     body = r.text or ""
