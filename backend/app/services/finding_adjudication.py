@@ -1321,6 +1321,11 @@ def project_adjudication_to_finding(db: Session, finding: Any, adjudication: Any
                 tech_stack=_tech,
                 evidence=str(_det.get("evidence") or ""),
             )
+            _h1_manual = list(_det.get("h1_manual_techniques") or [])
+            if _h1_manual:
+                _det["adjudication_next_steps"]["steps"].append(
+                    f"Técnicas do corpus H1 (NÃO auto-executadas — exigem autorização específica): {', '.join(str(t) for t in _h1_manual)}"
+                )
             finding.details = _det
         except Exception:
             pass

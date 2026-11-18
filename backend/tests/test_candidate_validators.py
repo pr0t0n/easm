@@ -167,3 +167,47 @@ def test_nosql_differential_classifier():
     assert kind == "error_page"
     kind, _ = _classify_differential('<script>window.location="/login"</script>')
     assert kind == "redirect"
+
+
+def test_h1_operators_extraction_empty_corpus_safe():
+    from app.services.nosql_probe import operators_from_h1_learnings
+    from unittest.mock import MagicMock
+    db = MagicMock()
+    db.query.return_value.filter.return_value.filter.return_value.limit.return_value.all.return_value = []
+    safe, manual = operators_from_h1_learnings(db)
+    assert safe == [] and manual == []
+
+
+def test_h1_operators_extraction_filters_unsafe():
+    from app.services.nosql_probe import operators_from_h1_learnings
+    from unittest.mock import MagicMock
+    row = MagicMock()
+    row.title = "NoSQLi report"
+    row.summary = "try [$ne] and [$gt] and [$where] and [$regex]"
+    row.steps_to_reproduce = None
+    db = MagicMock()
+    db.query.return_value.filter.return_value.filter.return_value.limit.return_value.all.return_value = [row]
+    safe, manual = operators_from_h1_learnings(db)
+    assert "[$ne]" in safe and "[$gt]" in safe and "[$regex]" in safe
+    assert "[$where]" in manual and "[$where]" not in safe
+
+
+def test_verify_nosql_merges_extra_operators():
+    from unittest.mock import patch
+    from app.services import nosql_probe
+    captured = {}
+    def fake_fetch(client, url, headers, max_redirects=5):
+        class R:
+            text = "x" * 10
+            status_code = 200
+            is_redirect = False
+        return R()
+    with patch.object(nosql_probe, "_fetch_limited", side_effect=fake_fetch):
+        orig = nosql_probe._candidate_endpoints
+        nosql_probe._candidate_endpoints = lambda u: ["http://t.example.com/a?p=1"]
+        try:
+            res = nosql_probe.verify_nosql([], extra_operators=["[$nin]"])
+            captured["attempts"] = res["attempts"]
+        finally:
+            nosql_probe._candidate_endpoints = orig
+    assert captured["attempts"] >= 4  # 1 extra + 3 default

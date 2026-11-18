@@ -13,6 +13,7 @@ nunca altera. Se nada diferencia, retorna refutado honestamente.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import httpx
 
@@ -53,6 +54,54 @@ def _classify_differential(body: str) -> tuple[str, str]:
 # Operadores benignos (não destrutivos) para teste diferencial.
 _OPERATORS = ["[$ne]", "[$gt]", "[$regex]"]
 _QUERY_PARAM = re.compile(r"([?&])([A-Za-z_][\w\-]*)=([^&#]*)")
+
+# Apenas estes operadores, quando encontrados nas learnings H1, são EXECUTADOS.
+# [$where] e afins executam JS no banco — NUNCA auto-executados; viram nota de
+# técnica manual no finding (política: probe read-only).
+_SAFE_LEARNING_OPERATORS = {"[$ne]", "[$gt]", "[$regex]", "[$eq]", "[$nin]", "[$exists]"}
+_OPERATOR_RE = re.compile(r"\[\$(\w{1,12})\]")
+_UNSAFE_NOTES = {"[$where]", "[$mapReduce]", "[$accumulator]", "[$function]"}
+
+
+def operators_from_h1_learnings(db: Any) -> tuple[list[str], list[str]]:
+    """Extrai operadores NoSQL do corpus H1 aceito. Retorna (operadores seguros
+    a executar, técnicas NÃO executadas que vão para análise manual).
+
+    As 12-13 learnings NoSQLi do corpus incluem padrões de fase genéricos
+    (rasos) e reports reais com operadores no corpo — o regex pega os dois e o
+    allowlist decide o que é executável."""
+    from app.models.models import VulnerabilityLearning
+
+    rows = (
+        db.query(VulnerabilityLearning)
+        .filter(VulnerabilityLearning.status == "accepted")
+        .filter(
+            VulnerabilityLearning.title.ilike("%nosql%")
+            | VulnerabilityLearning.title.ilike("%mongo%")
+            | VulnerabilityLearning.summary.ilike("%mongo%")
+            # operadores moram nos steps de reports classificados como idor/
+            # info_exposure — título não revela; '[\$' literal casa [ $ne ] etc.
+            | VulnerabilityLearning.steps_to_reproduce.ilike("%[$%")
+            | VulnerabilityLearning.learned_prompt.ilike("%mongo%")
+        )
+        .limit(150)
+        .all()
+    )
+    safe: list[str] = []
+    manual: list[str] = []
+    for row in rows:
+        text = " ".join([
+            str(getattr(row, "title", "") or ""),
+            str(getattr(row, "summary", "") or "")[:3000],
+            str(getattr(row, "steps_to_reproduce", "") or "")[:3000],
+        ])
+        for op in _OPERATOR_RE.findall(text):
+            token = f"[${op}]"
+            if token in _SAFE_LEARNING_OPERATORS and token not in safe:
+                safe.append(token)
+            elif token in _UNSAFE_NOTES and token not in manual:
+                manual.append(token)
+    return safe[:6], manual[:5]
 
 
 def _inject_operator(url: str, op: str) -> str | None:
@@ -102,11 +151,19 @@ def _fetch_limited(client: httpx.Client, url: str, headers: dict, max_redirects:
         return r
 
 
-def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict:
+def verify_nosql(
+    endpoints: list[str],
+    auth_headers: dict | None = None,
+    *,
+    extra_operators: list[str] | None = None,
+) -> dict:
     """Testa NoSQLi nos endpoints com parâmetro. Read-only."""
     auth = {k: v for k, v in (auth_headers or {}).items() if v}
     ua = {"User-Agent": "Mozilla/5.0 (easm-nosql-probe)", **auth}
     result = {"confirmed": False, "findings": [], "attempts": 0, "safe_proof": True}
+    # Operadores das learnings H1 (allowlist segura) entram na frente; o
+    # hardcoded cobre corpus frio. Dedup preserva ordem.
+    operators = list(dict.fromkeys([*(extra_operators or []), *_OPERATORS]))[:6]
     cands = _candidate_endpoints(endpoints)
     if not cands:
         result["note"] = "Nenhum endpoint com parâmetro para testar NoSQLi."
@@ -122,7 +179,7 @@ def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict
                 except Exception:
                     continue
                 base_len = len(base.text or "")
-                for op in _OPERATORS:
+                for op in operators:
                     inj = _inject_operator(url, op)
                     if not inj:
                         break
@@ -219,7 +276,17 @@ def run_nosql_for_scan(db, job, *, execution_context: str = "external") -> dict:
     except Exception:
         pass
 
-    res = verify_nosql(urls, auth)
+    # Operadores extraídos do corpus H1 (allowlist segura; [$where] etc. viram
+    # nota de técnica manual, nunca executado).
+    h1_ops, h1_manual = [], []
+    try:
+        h1_ops, h1_manual = operators_from_h1_learnings(db)
+    except Exception:
+        pass
+
+    res = verify_nosql(urls, auth, extra_operators=h1_ops)
+    if h1_manual:
+        res["manual_techniques_from_h1"] = h1_manual
     created = 0
     if res.get("findings"):
         raw = [{
@@ -234,7 +301,10 @@ def run_nosql_for_scan(db, job, *, execution_context: str = "external") -> dict:
                 "verification_status": "confirmed" if f.get("kind") in {"error-based", "differential-data"} else "hypothesis",
                 "vuln_family": "nosql_injection",
                 "execution_context": execution_context,
-                "discovery_method": "injeção de operador NoSQL ([$ne]/[$gt]/[$regex]) read-only",
+                "discovery_method": "injeção de operador NoSQL ([$ne]/[$gt]/[$regex]) read-only"
+                + (f" + operadores do corpus H1: {', '.join(h1_ops)}" if h1_ops else ""),
+                "h1_operators_tested": list(h1_ops or []),
+                "h1_manual_techniques": list(h1_manual or []),
             },
         } for f in res["findings"]]
         try:
