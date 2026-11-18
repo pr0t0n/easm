@@ -388,10 +388,13 @@ def deterministic_verdict(dossier: dict[str, Any]) -> dict[str, Any]:
         and details.get("inventory_only")
         and details.get("edge_control_detected")
     ):
+        # Inventário OSINT atrás de CDN: a verificação de ORIGIN é um teste
+        # DETERMINÍSTICO (Host header / IP direto) — plano vai nos next_steps,
+        # não em revisão humana (humano é exclusivo do guardrail).
         return {
-            "verdict": "needs_human_review",
-            "reason_code": "cdn_inventory_requires_origin_verification",
-            "confidence": 0.9,
+            "verdict": "inconclusive",
+            "reason_code": "cdn_inventory_origin_unverified",
+            "confidence": 0.85,
         }
     if any(item in AUTH_REQUIREMENTS for item in missing) and not (dossier.get("context") or {}).get("available_identities"):
         return {"verdict": "blocked", "reason_code": "missing_authenticated_identity", "confidence": 1.0}
@@ -1283,6 +1286,44 @@ def project_adjudication_to_finding(db: Session, finding: Any, adjudication: Any
     # not_applicable por "informational_observation" NÃO é falso positivo —
     # é uma observação válida fora da categoria de vulnerabilidade validável.
     finding.is_false_positive = verdict in {"refuted", "not_applicable"} and not reason.startswith("informational")
+    # Inconclusive sai COM plano de ação: payloads, o que coletar, visão da
+    # app — nunca um "inconclusive" nu (política: injeção exige prova mínima).
+    if verdict == "inconclusive":
+        try:
+            from app.services.adjudication_next_steps import build_next_steps
+            from app.services.vuln_family import classify_family
+
+            _det = dict(finding.details or {})
+            _tech: list[str] = []
+            try:
+                from app.db.session import SessionLocal
+                from app.models.models import ScanJob
+                _sdb = SessionLocal()
+                try:
+                    _job = _sdb.query(ScanJob).filter(ScanJob.id == finding.scan_job_id).first()
+                    if _job:
+                        _sd = dict(_job.state_data or {})
+                        _tech = [str(t) for t in list(_sd.get("detected_tech_stack") or _sd.get("tech_stack") or []) if str(t).strip()][:8]
+                finally:
+                    _sdb.close()
+            except Exception:
+                pass
+            _fam = str(_det.get("vuln_family") or "") or classify_family(
+                title=str(finding.title or ""), tool=str(finding.tool or "")
+            )
+            if _fam in {"", "outros", "unknown"} and (
+                "shodan" in str(finding.tool or "").lower() or _det.get("edge_control_detected")
+            ):
+                _fam = "osint_exposure"
+            _det["adjudication_next_steps"] = build_next_steps(
+                family=_fam,
+                payload=str(_det.get("payload") or ""),
+                tech_stack=_tech,
+                evidence=str(_det.get("evidence") or ""),
+            )
+            finding.details = _det
+        except Exception:
+            pass
     details = dict(finding.details or {})
     if verdict == "confirmed" and not str(finding.recommendation or "").strip():
         try:

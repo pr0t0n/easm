@@ -131,6 +131,11 @@ def build_scan_work_item(
         str(values.get("tool_name") or ""),
         values.get("profile"),
     )[:120]
+    # Fragmento de URL (#/login etc.) não vai para ferramentas — quebra masscan/
+    # nmap/httpx e corrompe o target (scan #9: alvo com '#/login' zerou o scan).
+    _raw_target = str(values.get("target") or "")
+    if "#" in _raw_target and "#easm-wire-" not in _raw_target:
+        values["target"] = _raw_target.split("#", 1)[0].rstrip("/") or _raw_target
     item = ScanWorkItem(**values)
     normalize_work_item_contract(item)
     return item

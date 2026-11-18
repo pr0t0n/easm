@@ -157,3 +157,13 @@ def test_human_test_command_includes_url_and_policy():
     from app.services.candidate_validators import build_human_test_command
     cmd = build_human_test_command("Defacement possible", "zap-baseline", {"url": "https://x.example.com/admin"})
     assert "GUARDRAIL" in cmd and "https://x.example.com/admin" in cmd and "curl -sk" in cmd
+
+
+def test_nosql_differential_classifier():
+    from app.services.nosql_probe import _classify_differential
+    kind, _ = _classify_differential('{"users":[{"name":"a","mail":"b"},{"name":"c","mail":"d"},{"name":"e","mail":"f"},{"name":"g","mail":"h"},{"name":"i","mail":"j"}]}')
+    assert kind == "data_leak"
+    kind, _ = _classify_differential("<html><title>Error</title><body>Exception stack trace</body></html>")
+    assert kind == "error_page"
+    kind, _ = _classify_differential('<script>window.location="/login"</script>')
+    assert kind == "redirect"

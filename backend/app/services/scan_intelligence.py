@@ -407,6 +407,23 @@ def _http_probe(host: str, port: int, timeout: float = 3.0) -> dict[str, Any] | 
             "content_type": response.headers.get("content-type"),
             "final_url": response.url,
         }
+    except requests.exceptions.TooManyRedirects as exc:
+        # Loop de redirect NÃO é superfície morta — o host responde HTTP.
+        # Tratar como vivo e preservar a cadeia: o loop em si é um achado
+        # (scans #9/#10: homolog com redirect loop → tudo drenou em 0 findings).
+        chain = [
+            str(getattr(r, "url", "") or "")
+            for r in list(getattr(exc.response, "history", []) or [])[:8]
+        ] if getattr(exc, "response", None) is not None else []
+        return {
+            "url": url,
+            "status_code": 302,
+            "server": None,
+            "content_type": None,
+            "final_url": url,
+            "redirect_loop": True,
+            "redirect_chain": chain,
+        }
     except Exception:  # noqa: BLE001
         return None
 

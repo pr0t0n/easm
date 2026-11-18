@@ -24,6 +24,32 @@ _ERROR_RE = re.compile(
     r"(MongoError|Mongo\s*Server|BSONError|CastError|E11000|\$where|"
     r"unexpected token.*\$|querySelector|MongooseError|unterminated)", re.I)
 
+# Resposta diferencial PODE ser vazamento real ou só página de erro/redirect.
+# Sem essa análise, um delta de tamanho virava "confirmed" — evidência fraca.
+_RECORD_RE = re.compile(r'"[\w\-]+"\s*:\s*', re.DOTALL)          # JSON com campos
+_HTML_ERROR_RE = re.compile(r"(<html|<!doctype|<title>|stack trace|exception|error page)", re.I)
+_REDIRECT_RE = re.compile(r'(window\.location|http-equiv="refresh"|location\.href)', re.I)
+
+
+def _classify_differential(body: str) -> tuple[str, str]:
+    """Classifica o corpo da resposta diferencial: 'data_leak' (registros),
+    'error_page', 'redirect', 'unknown'. Retorna também amostra redigida."""
+    text = body or ""
+    if not text.strip():
+        return "empty", ""
+    if _REDIRECT_RE.search(text) and len(_RECORD_RE.findall(text)) < 5:
+        return "redirect", ""
+    if _HTML_ERROR_RE.search(text) and len(_RECORD_RE.findall(text)) < 5:
+        sample = re.sub(r"\s+", " ", text)[:160]
+        return "error_page", sample
+    records = _RECORD_RE.findall(text)
+    if len(records) >= 5:
+        # amostra de um suposto registro, sem dados sensíveis completos
+        m = re.search(r'"[\w\-]+"\s*:\s*"([^"]{0,60})', text)
+        sample = (m.group(0)[:80] + "…") if m else re.sub(r"\s+", " ", text)[:120] + "…"
+        return "data_leak", sample
+    return "unknown", re.sub(r"\s+", " ", text)[:120]
+
 # Operadores benignos (não destrutivos) para teste diferencial.
 _OPERATORS = ["[$ne]", "[$gt]", "[$regex]"]
 _QUERY_PARAM = re.compile(r"([?&])([A-Za-z_][\w\-]*)=([^&#]*)")
@@ -93,18 +119,34 @@ def verify_nosql(endpoints: list[str], auth_headers: dict | None = None) -> dict
                             "severity": "high", "vuln_family": "nosql_injection", "kind": "error-based",
                         })
                         break
-                    # 2) diferencial forte (operador interpretado como query)
+                    # 2) diferencial — só vira confirmação se o corpo trouxer
+                    # REGISTROS (vazamento real). Delta de tamanho sozinho é
+                    # hipótese (pode ser página de erro/redirect).
                     if r.status_code == 200 and base.status_code == 200 and base_len > 0:
                         if abs(len(body) - base_len) > max(800, base_len * 0.6):
-                            result["findings"].append({
-                                "endpoint": url, "payload": inj,
-                                "evidence": (f"Operador {op}: resposta diferencial "
-                                             f"(base={base_len} → inj={len(body)} bytes) — operador "
-                                             f"interpretado como query NoSQL."),
-                                "severity": "medium", "vuln_family": "nosql_injection",
-                                "kind": "differential",
-                            })
-                            result["confirmed"] = True
+                            kind_body, sample = _classify_differential(body)
+                            if kind_body == "data_leak":
+                                result["confirmed"] = True
+                                result["findings"].append({
+                                    "endpoint": url, "payload": inj,
+                                    "evidence": (f"Operador {op}: resposta com REGISTROS "
+                                                 f"(base={base_len} → inj={len(body)} bytes; "
+                                                 f"amostra redigida: {sample}) — operador interpretado "
+                                                 f"como query NoSQL com retorno de dados."),
+                                    "severity": "high", "vuln_family": "nosql_injection",
+                                    "kind": "differential-data",
+                                })
+                            else:
+                                result["findings"].append({
+                                    "endpoint": url, "payload": inj,
+                                    "evidence": (f"Operador {op}: resposta diferencial "
+                                                 f"(base={base_len} → inj={len(body)} bytes; corpo="
+                                                 f"{kind_body}) — delta isolado NÃO é prova; "
+                                                 f"analisar conteúdo e tentar bypass de autenticação "
+                                                 f"com [$regex]."),
+                                    "severity": "medium", "vuln_family": "nosql_injection",
+                                    "kind": "differential-weak",
+                                })
                             break
     except Exception as exc:
         result["note"] = f"erro: {type(exc).__name__}"
@@ -161,7 +203,10 @@ def run_nosql_for_scan(db, job, *, execution_context: str = "external") -> dict:
             "details": {
                 "tool": "nosql_probe", "asset": f.get("endpoint"), "matched_at": f.get("endpoint"),
                 "payload": f.get("payload"), "evidence": f.get("evidence"),
-                "owasp_category": "A03:2021 Injection", "verification_status": "confirmed",
+                "owasp_category": "A03:2021 Injection",
+                # Só error-based ou differential-data com REGISTROS é confirmed;
+                # delta de tamanho sozinho entra como hipótese a validar.
+                "verification_status": "confirmed" if f.get("kind") in {"error-based", "differential-data"} else "hypothesis",
                 "vuln_family": "nosql_injection",
                 "execution_context": execution_context,
                 "discovery_method": "injeção de operador NoSQL ([$ne]/[$gt]/[$regex]) read-only",
