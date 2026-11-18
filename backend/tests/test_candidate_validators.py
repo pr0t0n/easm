@@ -169,27 +169,42 @@ def test_nosql_differential_classifier():
     assert kind == "redirect"
 
 
-def test_h1_operators_extraction_empty_corpus_safe():
-    from app.services.nosql_probe import operators_from_h1_learnings
-    from unittest.mock import MagicMock
-    db = MagicMock()
-    db.query.return_value.filter.return_value.filter.return_value.limit.return_value.all.return_value = []
-    safe, manual = operators_from_h1_learnings(db)
-    assert safe == [] and manual == []
-
-
-def test_h1_operators_extraction_filters_unsafe():
-    from app.services.nosql_probe import operators_from_h1_learnings
+def test_pack_extraction_filters_unsafe():
+    from app.services.operational_skills import extract_pack_from_learning
     from unittest.mock import MagicMock
     row = MagicMock()
     row.title = "NoSQLi report"
     row.summary = "try [$ne] and [$gt] and [$where] and [$regex]"
     row.steps_to_reproduce = None
+    row.learned_mission = ""
+    pack = extract_pack_from_learning(row)
+    assert pack is not None
+    assert "[$ne]" in pack["payloads"] and "[$gt]" in pack["payloads"] and "[$regex]" in pack["payloads"]
+    assert any("[$where]" in t for t in pack["manual_techniques"])
+
+
+def test_pack_extraction_empty_when_shallow():
+    from app.services.operational_skills import extract_pack_from_learning
+    from unittest.mock import MagicMock
+    row = MagicMock()
+    row.title = "phase pattern"
+    row.summary = "use theHarvester and whatweb"
+    row.steps_to_reproduce = "1. theHarvester -d {domain}"
+    row.learned_mission = ""
+    assert extract_pack_from_learning(row) is None
+
+
+def test_operational_skill_builtin_complete_for_nosql():
+    from unittest.mock import MagicMock
+    from app.services.operational_skills import get_operational_skill
     db = MagicMock()
-    db.query.return_value.filter.return_value.filter.return_value.limit.return_value.all.return_value = [row]
-    safe, manual = operators_from_h1_learnings(db)
-    assert "[$ne]" in safe and "[$gt]" in safe and "[$regex]" in safe
-    assert "[$where]" in manual and "[$where]" not in safe
+    db.query.return_value.filter.return_value.first.return_value = None
+    pack = get_operational_skill(db, "nosql_injection")
+    assert pack["platform_complete"] is True
+    assert "[$ne]" in pack["payloads"]
+    assert pack["evidence_bar"].get("policy")
+    assert any("[$where]" in t for t in pack["manual_techniques"])
+    assert any("[$where]" in t for t in pack["manual_techniques"])
 
 
 def test_verify_nosql_merges_extra_operators():

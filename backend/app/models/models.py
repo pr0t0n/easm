@@ -569,6 +569,29 @@ class ScanValidationMetrics(Base):
     scan_job = relationship("ScanJob")
 
 
+class FamilySkillPack(Base):
+    """Skill pack operacional por família — A PONTE entre o Skill Factory
+    (H1) e os testes. O Factory extrai payloads/técnicas das learnings aceitas
+    e grava aqui; os probes consomem via operational_skills.get_operational_skill.
+
+    Um pack = 1 skill COMPLETA por tipo de teste: payloads executáveis
+    (allowlist), técnicas manuais, validators, barra de evidência e fontes.
+    """
+
+    __tablename__ = "family_skill_packs"
+
+    family: Mapped[str] = mapped_column(String(60), primary_key=True)
+    payloads: Mapped[list] = mapped_column(JSONB, default=list)        # executáveis (allowlist)
+    manual_techniques: Mapped[list] = mapped_column(JSONB, default=list)  # nunca auto-executadas
+    validators: Mapped[list] = mapped_column(JSONB, default=list)      # tool/profile/estágio
+    evidence_bar: Mapped[dict] = mapped_column(JSONB, default=dict)    # o que conta como prova
+    sources: Mapped[list] = mapped_column(JSONB, default=list)         # learning ids H1
+    quality_score: Mapped[float] = mapped_column(Float, default=0.0)   # média dos Scores do Factory
+    h1_depth: Mapped[int] = mapped_column(Integer, default=0)          # nº de fontes H1 no pack
+    platform_complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
 class JevDecision(Base):
     """Decisão tipada registrada pela porta de decisão (decision_port).
 

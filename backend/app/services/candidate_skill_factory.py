@@ -156,6 +156,13 @@ def apply_triage(db: Any, learning: Any, verdict: dict[str, Any]) -> str:
             f"skill_factory: auto-accept (safe p/jev, quality {verdict.get('quality')}/5, "
             f"family {verdict.get('family')})"
         )
+        # DEFINITIVO: learning aceita alimenta o SKILL PACK da família — os
+        # testes (probes/validators) consomem o pack, não o corpus direto.
+        try:
+            from app.services.operational_skills import upsert_pack_from_learning
+            upsert_pack_from_learning(db, learning, quality=int(verdict.get("quality") or 0))
+        except Exception:
+            pass
         return "auto_accepted"
     # Fila humana ranqueada: score visível para triagem manual.
     learning.review_notes = (

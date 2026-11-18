@@ -63,47 +63,6 @@ _OPERATOR_RE = re.compile(r"\[\$(\w{1,12})\]")
 _UNSAFE_NOTES = {"[$where]", "[$mapReduce]", "[$accumulator]", "[$function]"}
 
 
-def operators_from_h1_learnings(db: Any) -> tuple[list[str], list[str]]:
-    """Extrai operadores NoSQL do corpus H1 aceito. Retorna (operadores seguros
-    a executar, técnicas NÃO executadas que vão para análise manual).
-
-    As 12-13 learnings NoSQLi do corpus incluem padrões de fase genéricos
-    (rasos) e reports reais com operadores no corpo — o regex pega os dois e o
-    allowlist decide o que é executável."""
-    from app.models.models import VulnerabilityLearning
-
-    rows = (
-        db.query(VulnerabilityLearning)
-        .filter(VulnerabilityLearning.status == "accepted")
-        .filter(
-            VulnerabilityLearning.title.ilike("%nosql%")
-            | VulnerabilityLearning.title.ilike("%mongo%")
-            | VulnerabilityLearning.summary.ilike("%mongo%")
-            # operadores moram nos steps de reports classificados como idor/
-            # info_exposure — título não revela; '[\$' literal casa [ $ne ] etc.
-            | VulnerabilityLearning.steps_to_reproduce.ilike("%[$%")
-            | VulnerabilityLearning.learned_prompt.ilike("%mongo%")
-        )
-        .limit(150)
-        .all()
-    )
-    safe: list[str] = []
-    manual: list[str] = []
-    for row in rows:
-        text = " ".join([
-            str(getattr(row, "title", "") or ""),
-            str(getattr(row, "summary", "") or "")[:3000],
-            str(getattr(row, "steps_to_reproduce", "") or "")[:3000],
-        ])
-        for op in _OPERATOR_RE.findall(text):
-            token = f"[${op}]"
-            if token in _SAFE_LEARNING_OPERATORS and token not in safe:
-                safe.append(token)
-            elif token in _UNSAFE_NOTES and token not in manual:
-                manual.append(token)
-    return safe[:6], manual[:5]
-
-
 def _inject_operator(url: str, op: str) -> str | None:
     """Transforma o 1º param ?p=v em ?p[$ne]=v (injeção de operador)."""
     m = _QUERY_PARAM.search(url)
@@ -276,11 +235,16 @@ def run_nosql_for_scan(db, job, *, execution_context: str = "external") -> dict:
     except Exception:
         pass
 
-    # Operadores extraídos do corpus H1 (allowlist segura; [$where] etc. viram
-    # nota de técnica manual, nunca executado).
+    # Skill pack operacional (registry): builtin plataforma + enriquecimento
+    # H1 via Skill Factory (family_skill_packs). DEFINITIVO: o probe consome a
+    # skill completa da família, não uma lista hardcoded.
     h1_ops, h1_manual = [], []
     try:
-        h1_ops, h1_manual = operators_from_h1_learnings(db)
+        from app.services.operational_skills import get_operational_skill
+        _pack = get_operational_skill(db, "nosql_injection")
+        # só operadores NoSQL ([$op]) são injetáveis; payloads de outra forma viram nota
+        h1_ops = [p for p in list(_pack.get("payloads") or []) if re.match(r"^\[\$\w+\]$", str(p))]
+        h1_manual = list(_pack.get("manual_techniques") or [])[:6]
     except Exception:
         pass
 

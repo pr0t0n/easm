@@ -1322,6 +1322,19 @@ def project_adjudication_to_finding(db: Session, finding: Any, adjudication: Any
                 evidence=str(_det.get("evidence") or ""),
             )
             _h1_manual = list(_det.get("h1_manual_techniques") or [])
+            try:
+                from app.services.operational_skills import get_operational_skill
+                _pack = get_operational_skill(db, _fam)
+                for _t in list(_pack.get("manual_techniques") or [])[:6]:
+                    if _t not in _h1_manual:
+                        _h1_manual.append(_t)
+                _bar = dict(_pack.get("evidence_bar") or {})
+                if _bar.get("policy"):
+                    _det["adjudication_next_steps"]["evidence_bar"] = _bar
+                    if _bar["policy"] not in _det["adjudication_next_steps"]["steps"]:
+                        _det["adjudication_next_steps"]["steps"].append(f"Barra de evidência da skill: {_bar['policy']}")
+            except Exception:
+                pass
             if _h1_manual:
                 _det["adjudication_next_steps"]["steps"].append(
                     f"Técnicas do corpus H1 (NÃO auto-executadas — exigem autorização específica): {', '.join(str(t) for t in _h1_manual)}"

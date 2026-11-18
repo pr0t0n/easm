@@ -9264,3 +9264,108 @@ def skill_factory_triage_h1_batch(self, limit: int = 0) -> dict[str, Any]:
         return {"processed": processed, "error": f"{type(exc).__name__}: {exc}"[:300]}
     finally:
         db.close()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Skill Packs — backfill do corpus + deep-fetch H1 (Estágio 7 definitivo)
+# ─────────────────────────────────────────────────────────────────────────────
+
+@celery.task(name="skill_packs.rebuild_from_corpus", bind=True, max_retries=0, queue="worker.unit.reporting")
+def skill_packs_rebuild_from_corpus(self, limit: int = 5000) -> dict[str, Any]:
+    """Reconstrói family_skill_packs a partir do corpus aceito. Idempotente."""
+    from app.db.session import SessionLocal
+    from app.services.operational_skills import rebuild_packs_from_corpus
+
+    db = SessionLocal()
+    try:
+        touched = rebuild_packs_from_corpus(db, limit=limit)
+        db.commit()
+        return {"families_touched": len(touched), "per_family": touched}
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"error": f"{type(exc).__name__}: {exc}"[:250]}
+    finally:
+        db.close()
+
+
+@celery.task(name="skill_packs.h1_deep_fetch", bind=True, max_retries=0, queue="worker.unit.reporting")
+def skill_packs_h1_deep_fetch(self, limit: int = 25) -> dict[str, Any]:
+    """Aumenta a PROFUNDIDADE do H1: puxa o conteúdo completo dos reports
+    (source_urls) das learnings aceitas mais promissoras e re-extrai
+    payloads/técnicas — sem depth suficiente, o pack fica no builtin
+    plataforma (platform_complete). Best-effort, respeitando o alvo."""
+    from app.db.session import SessionLocal
+    from app.models.models import VulnerabilityLearning
+
+    db = SessionLocal()
+    fetched = enriched = errors = 0
+    try:
+        rows = (
+            db.query(VulnerabilityLearning)
+            .filter(VulnerabilityLearning.status == "accepted")
+            .filter(VulnerabilityLearning.source_urls.isnot(None))
+            # profundidade provável primeiro: títulos de injection/nosql/mongo
+            .order_by(
+                sa_case := __import__("sqlalchemy").case(
+                    (
+                        VulnerabilityLearning.title.ilike("%inject%")
+                        | VulnerabilityLearning.title.ilike("%nosql%")
+                        | VulnerabilityLearning.title.ilike("%mongo%")
+                        | VulnerabilityLearning.title.ilike("%sqli%"),
+                        0,
+                    ),
+                    else_=1,
+                ),
+                VulnerabilityLearning.id.asc(),
+            )
+            .limit(int(limit))
+            .all()
+        )
+        for row in rows:
+            urls = [str(u) for u in list(row.source_urls or []) if str(u).startswith("http")][:2]
+            if not urls:
+                continue
+            try:
+                from app.services.vulnerability_learning_service import fetch_learning_sources
+                reports = fetch_learning_sources(urls)
+                fetched += int(bool(reports))
+                blob = " ".join(
+                    str((r or {}).get("text") or (r or {}).get("body") or "")[:6000]
+                    for r in (reports or [])
+                )
+                if not blob.strip():
+                    continue
+                from app.services.operational_skills import extract_pack_from_learning
+
+                class _Row:
+                    pass
+                shadow = _Row()
+                shadow.title = row.title
+                shadow.summary = blob[:3000]
+                shadow.steps_to_reproduce = blob[3000:6000]
+                shadow.learned_mission = ""
+                pack = extract_pack_from_learning(shadow)
+                if pack and (pack["payloads"] or pack["manual_techniques"]):
+                    from app.services.operational_skills import upsert_pack_from_learning
+                    raw = dict(row.raw_extraction or {})
+                    raw["deep_fetched_at"] = __import__("datetime").datetime.now().isoformat()
+                    raw["deep_payloads"] = pack["payloads"]
+                    row.raw_extraction = raw
+                    db.add(row)
+                    upsert_pack_from_learning(db, row, quality=4)
+                    enriched += 1
+            except Exception:  # noqa: BLE001
+                errors += 1
+        db.commit()
+        return {"candidates": len(rows), "fetched": fetched, "enriched": enriched, "errors": errors}
+    except Exception as exc:  # noqa: BLE001
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        return {"error": f"{type(exc).__name__}: {exc}"[:250]}
+    finally:
+        db.close()
