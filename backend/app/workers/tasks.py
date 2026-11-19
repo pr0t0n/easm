@@ -1329,6 +1329,67 @@ def _schedule_work_item_poll(item_id: int, *, countdown: int) -> bool:
     )
 
 
+def _terminalize_from_runner(db: Any, item: Any, kali_job_id: str, now: Any) -> bool:
+    """Última linha de defesa: busca o resultado direto no kali_runner e
+    terminaliza o item, sem depender do poll/postprocess (que pode estar em
+    loop de falha). True se terminalizou."""
+    from datetime import datetime, timedelta
+
+    import httpx
+
+    from app.core.config import settings
+
+    url = f"{str(getattr(settings, 'kali_runner_url', '') or 'http://kali_runner:8088').rstrip('/')}/jobs/{kali_job_id}/result?stdout_cap=12000"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            data = resp.json() or {}
+    except Exception as exc:
+        item.status = "failed"
+        item.last_error = f"terminalize_fetch_failed:{type(exc).__name__}"
+        item.finished_at = datetime.now()
+        return True
+
+    runner_status = str(data.get("status") or "")
+    stdout = data.get("stdout")
+    if stdout is None and isinstance(data, dict):
+        stdout = data.get("result", {}).get("stdout") if isinstance(data.get("result"), dict) else None
+    result_state = dict(item.result or {})
+    result_state.update({
+        "status": "executed",
+        "return_code": data.get("return_code"),
+        "stdout": stdout or "",
+        "stderr": data.get("stderr") or "",
+        "terminalized_by": "stale_rehydration_circuit_breaker",
+        "kali_job_id": kali_job_id,
+    })
+    item.result = result_state
+    if runner_status in {"done", "failed", "timeout"} or data.get("return_code") is not None:
+        item.status = "completed" if str(data.get("return_code")) == "0" else "failed"
+        item.last_error = None if item.status == "completed" else f"runner_{runner_status or 'rc'}"
+    else:
+        item.status = "failed"
+        item.last_error = "runner_job_unresolvable"
+    item.finished_at = datetime.now()
+    item.lease_until = now + timedelta(seconds=60)
+    db.add(item)
+    try:
+        from app.models.models import ScanLog
+        db.add(ScanLog(
+            scan_job_id=int(item.scan_job_id),
+            source="work-queue",
+            level="WARNING",
+            message=(
+                f"stale_circuit_breaker item={item.id} kali_job={kali_job_id} "
+                f"→ {item.status} (reidratações sem progresso; resultado recuperado direto do runner)"
+            )[:400],
+        ))
+    except Exception:
+        pass
+    return True
+
+
 def _rehydrate_stale_work_item_pollers(
     db: Session,
     scan_id: int,
@@ -1367,6 +1428,19 @@ def _rehydrate_stale_work_item_pollers(
     for item in stale_items:
         result_state = dict(item.result or {})
         kali_job_id = str(result_state.get("kali_job_id") or result_state.get("dispatch_task_id") or "")
+        # Circuit-breaker de terminalização: se o item já foi reidratado várias
+        # vezes sem sair de 'submitted' (loop de falha determinística no
+        # poll/postprocess — ex.: UniqueViolation no seed, scan #13: 18h preso),
+        # o próprio reidratador busca o resultado no runner e terminaliza.
+        # Sem isso, qualquer veneno repetido no caminho de conclusão = travamento
+        # infinito, independente de quantos reidratações aconteçam.
+        meta = dict(item.item_metadata or {})
+        rh_count = int(meta.get("poll_rehydration_count") or 0) + 1
+        meta["poll_rehydration_count"] = rh_count
+        item.item_metadata = meta
+        if rh_count >= 8 and kali_job_id:
+            _terminalize_from_runner(db, item, kali_job_id, now)
+            continue
         if not kali_job_id:
             item.status = "retry" if int(item.attempts or 0) < int(item.max_attempts or 1) else "failed"
             item.last_error = "missing_kali_job_id_rehydration"
@@ -1474,6 +1548,31 @@ def _rehydrate_orphaned_dispatched_work_items(
         mode = "unit"
 
     for item in candidates:
+        # Circuit-breaker: dispatched re-publicado N vezes sem o execute pegar
+        # (fila de destino com consumidor morto, lock fantasma etc.) → não
+        # re-publica mais; devolve para a fila como 'queued' (dispacher retenta
+        # por outro caminho) ou failed após mais ciclos. Evita loop infinito de
+        # republish (padrão que travou scans #6/#7 por horas).
+        _meta = dict(item.item_metadata or {})
+        _rd = int(_meta.get("dispatch_rehydration_count") or 0) + 1
+        _meta["dispatch_rehydration_count"] = _rd
+        item.item_metadata = _meta
+        if _rd >= 10:
+            item.status = "failed"
+            item.last_error = "dispatch_rehydration_exhausted:execute_never_picked_up"
+            item.finished_at = now
+            item.lease_until = None
+            db.add(item)
+            db.add(ScanLog(
+                scan_job_id=int(scan_id),
+                source="work-queue",
+                level="WARNING",
+                message=(
+                    f"dispatch_circuit_breaker item={item.id} tool={item.tool_name} "
+                    f"→ failed após {_rd} re-publicações sem execução"
+                )[:400],
+            ))
+            continue
         if redis_client is not None:
             try:
                 if redis_client.get(f"work_item_execute_lock:{int(item.id)}"):
