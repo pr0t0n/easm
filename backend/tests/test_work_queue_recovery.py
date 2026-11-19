@@ -527,7 +527,15 @@ def test_terminal_scan_finishes_late_work_item_without_requeue() -> None:
 
 
 def test_retry_policy_only_treats_required_phase_tools_as_required() -> None:
+    from app.services.offensive_operator_core import PHASE_CONTRACTS
     from app.workers.tasks import _work_item_tool_is_required
 
-    assert _work_item_tool_is_required(SimpleNamespace(phase_id="P17", tool_name="nuclei")) is True
-    assert _work_item_tool_is_required(SimpleNamespace(phase_id="P17", tool_name="sqlmap")) is False
+    # dirigido pelo CONTRATO (que evolui), não por nomes hardcoded
+    contract = PHASE_CONTRACTS.get("P17") or {}
+    required = set(contract.get("required_tools") or [])
+    optional = set(contract.get("optional_tools") or [])
+    assert required, "contrato P17 deve declarar required_tools"
+    for tool in sorted(required):
+        assert _work_item_tool_is_required(SimpleNamespace(phase_id="P17", tool_name=tool)) is True
+    for tool in sorted(optional - required):
+        assert _work_item_tool_is_required(SimpleNamespace(phase_id="P17", tool_name=tool)) is False

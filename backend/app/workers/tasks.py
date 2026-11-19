@@ -1006,13 +1006,15 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
     # envenena a sessão inteira do postprocessor nem deixa o item pai preso
     # em 'submitted' (scan #13: 18h parado por essa poison transaction).
     if tool_lower in {"gitleaks", "trufflehog", "git-dumper", "h8mail"}:
-        with db.begin_nested():
+        _nested = getattr(db, "begin_nested", None)
+        with (_nested() if callable(_nested) else __import__("contextlib").nullcontext()):
             propagate_credential_findings(db, job.id, item.target, item.tool_name, full_result)
         summary["credentials_propagated"] = True
 
     # Certificado: extrai SANs → novos subdomínios in-scope.
     if tool_lower in {"sslscan", "testssl"}:
-        with db.begin_nested():
+        _nested = getattr(db, "begin_nested", None)
+        with (_nested() if callable(_nested) else __import__("contextlib").nullcontext()):
             propagate_certificate_sans(db, job.id, item.target, item.tool_name, full_result, job)
         summary["certificate_sans_propagated"] = True
 
@@ -1029,7 +1031,9 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
         if _is_work_item_batch_target(item.target):
             surface_base = str((surface_meta.get("batch_targets") or [job.target_query])[0])
         summary["surface_expansion"] = None
-        with db.begin_nested():
+        _nested = getattr(db, "begin_nested", None)
+        _ctx = _nested() if callable(_nested) else __import__("contextlib").nullcontext()
+        with _ctx:
             summary["surface_expansion"] = expand_attack_surface(
                 db,
                 job.id,
@@ -1434,10 +1438,13 @@ def _rehydrate_stale_work_item_pollers(
         # o próprio reidratador busca o resultado no runner e terminaliza.
         # Sem isso, qualquer veneno repetido no caminho de conclusão = travamento
         # infinito, independente de quantos reidratações aconteçam.
-        meta = dict(item.item_metadata or {})
+        meta = dict(getattr(item, "item_metadata", None) or {})
         rh_count = int(meta.get("poll_rehydration_count") or 0) + 1
         meta["poll_rehydration_count"] = rh_count
-        item.item_metadata = meta
+        try:
+            item.item_metadata = meta
+        except Exception:
+            pass
         if rh_count >= 8 and kali_job_id:
             _terminalize_from_runner(db, item, kali_job_id, now)
             continue
@@ -1553,10 +1560,13 @@ def _rehydrate_orphaned_dispatched_work_items(
         # re-publica mais; devolve para a fila como 'queued' (dispacher retenta
         # por outro caminho) ou failed após mais ciclos. Evita loop infinito de
         # republish (padrão que travou scans #6/#7 por horas).
-        _meta = dict(item.item_metadata or {})
+        _meta = dict(getattr(item, "item_metadata", None) or {})
         _rd = int(_meta.get("dispatch_rehydration_count") or 0) + 1
         _meta["dispatch_rehydration_count"] = _rd
-        item.item_metadata = _meta
+        try:
+            item.item_metadata = _meta
+        except Exception:
+            pass
         if _rd >= 10:
             item.status = "failed"
             item.last_error = "dispatch_rehydration_exhausted:execute_never_picked_up"

@@ -226,3 +226,21 @@ def test_verify_nosql_merges_extra_operators():
         finally:
             nosql_probe._candidate_endpoints = orig
     assert captured["attempts"] >= 4  # 1 extra + 3 default
+
+
+def test_all_active_families_have_complete_packs():
+    from app.services.operational_skills import BUILTIN_SKILL_PACKS
+    from app.services.vuln_family import FAMILY_LABELS
+
+    active = {
+        f for f in FAMILY_LABELS
+        if f not in {"outros", "dos", "ddos", "resource_consumption", "defacement",
+                     "data_destruction", "lfi", "lfri", "type_juggling", "prototype_pollution",
+                     "excessive_data_exposure", "nosql_injection"}
+    }
+    active.add("nosql_injection")
+    missing = sorted(f for f in active if f not in BUILTIN_SKILL_PACKS)
+    assert not missing, f"famílias sem pack completo: {missing}"
+    for fam, pack in BUILTIN_SKILL_PACKS.items():
+        assert pack.get("evidence_bar", {}).get("policy"), fam
+        assert pack.get("validators"), fam

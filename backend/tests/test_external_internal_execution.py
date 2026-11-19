@@ -1011,9 +1011,10 @@ def test_nosql_internal_uses_session_material_and_internal_endpoints(monkeypatch
         def query(self, *args, **kwargs):
             return Query()
 
-    def fake_verify(urls, auth_headers=None):
+    def fake_verify(urls, auth_headers=None, **kwargs):
         seen["urls"] = urls
         seen["auth_headers"] = dict(auth_headers or {})
+        seen["extra_operators"] = list(kwargs.get("extra_operators") or [])
         return {"confirmed": False, "findings": []}
 
     monkeypatch.setattr("app.services.auth_session_manager.AuthSessionManager", Manager)

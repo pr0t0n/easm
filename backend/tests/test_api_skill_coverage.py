@@ -53,9 +53,10 @@ def test_api_skill_coverage_accepts_complete_top20_mcp_run():
     )
 
     assert snapshot["complete"] is True
-    assert snapshot["expected_skills"] == 20
-    assert len(snapshot["skills_completed_ids"]) == 20
-    assert len(snapshot["skills_completed_via_mcp_ids"]) == 20
+    # invariante: o snapshot reflete o catálogo atual (que evolui) — não um número fixo
+    assert snapshot["expected_skills"] == len(skill_ids)
+    assert len(snapshot["skills_completed_ids"]) == len(skill_ids)
+    assert len(snapshot["skills_completed_via_mcp_ids"]) == len(skill_ids)
     assert snapshot["rag_used"] is True
     assert snapshot["swagger"]["paths_total"] == 1
     assert snapshot["swagger"]["paths_observed"] == 1

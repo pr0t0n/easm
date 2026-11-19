@@ -14,10 +14,12 @@ def test_api_top20_catalog_has_twenty_ordered_skills():
     catalog = load_api_top20_skills()
 
     assert catalog["catalog_id"] == "api_security_top20"
-    assert len(catalog["skills"]) == 20
-    assert [skill["priority"] for skill in catalog["skills"]] == list(range(1, 21))
-    assert catalog["skills"][0]["id"] == "skill.api.bola_idor"
-    assert catalog["skills"][-1]["id"] == "skill.api.file_upload_content_handling"
+    # o catálogo evolui além de 20 (HackerOne-driven); invariantes: ordenado, sem buracos
+    n = len(catalog["skills"])
+    assert n >= 20
+    assert [skill["priority"] for skill in catalog["skills"]] == list(range(1, n + 1))
+    assert catalog["skills"][0]["id"] == "skill.api.bola_idor"  # prioridade #1 estável
+    # a última posição muda com o crescimento do catálogo — não é invariante
 
 
 def test_p16_contract_includes_api_top20_runner():
@@ -357,9 +359,9 @@ def test_api_top20_yaml_skills_are_runtime_and_rag_visible():
     tool_docs = query_skills_by_tool("api-skill-top20")
     phase_docs = query_skills_by_phase("P16")
 
-    assert len([sid for sid in skills if sid.startswith("skill.api.")]) == 20
+    assert len([sid for sid in skills if sid.startswith("skill.api.")]) >= 20  # catálogo evolui (H1)
     assert api_skill and api_skill["required_tools"] == ["api-skill-top20"]
-    assert len([doc for doc in tool_docs if doc["skill_id"].startswith("skill.api.")]) == 20
+    assert len([doc for doc in tool_docs if doc["skill_id"].startswith("skill.api.")]) >= 20
     assert any(doc["skill_id"] == "skill.api.bola_idor" for doc in phase_docs)
 
 

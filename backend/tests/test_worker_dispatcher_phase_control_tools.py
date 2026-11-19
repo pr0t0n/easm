@@ -150,7 +150,7 @@ def test_execute_tool_with_workers_routes_api_top20_with_mcp_adapter_contract():
          patch("app.services.worker_dispatcher._resolve_auth_context", return_value={}), \
          patch("app.services.worker_dispatcher._persist_result_artifact"), \
          patch("app.services.worker_dispatcher.mcp_client.tool_available_sync", return_value=True) as mock_available, \
-         patch("app.services.worker_dispatcher.mcp_client.execute_kali_tool_sync", return_value=dict(fake_result)) as mock_mcp, \
+         patch("app.services.worker_dispatcher.mcp_client.execute_kali_tool_async", return_value=dict(fake_result)) as mock_mcp, \
          patch("app.services.worker_dispatcher.execute_via_kali") as mock_kali:
         result = execute_tool_with_workers(
             "api-skill-top20",
@@ -186,7 +186,7 @@ def test_execute_tool_with_workers_does_not_filter_api_top20_with_discovery_skil
     with patch("app.services.worker_dispatcher._resolve_auth_context", return_value={}), \
          patch("app.services.worker_dispatcher._persist_result_artifact"), \
          patch("app.services.worker_dispatcher.mcp_client.tool_available_sync", return_value=True), \
-         patch("app.services.worker_dispatcher.mcp_client.execute_kali_tool_sync", return_value=dict(fake_result)) as mock_mcp:
+         patch("app.services.worker_dispatcher.mcp_client.execute_kali_tool_async", return_value=dict(fake_result)) as mock_mcp:
         result = execute_tool_with_workers(
             "api-skill-top20",
             "https://api.example.com",
