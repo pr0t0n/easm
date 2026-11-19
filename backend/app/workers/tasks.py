@@ -1001,13 +1001,19 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
             return checkpoint
 
     # Credenciais: gitleaks/trufflehog → credential stuffing em outros targets.
+    # Savepoint por frente: um UniqueViolation num seed derivado (item duplicado
+    # por constraint scan/phase/tool/target) só reverte aquele insert — não
+    # envenena a sessão inteira do postprocessor nem deixa o item pai preso
+    # em 'submitted' (scan #13: 18h parado por essa poison transaction).
     if tool_lower in {"gitleaks", "trufflehog", "git-dumper", "h8mail"}:
-        propagate_credential_findings(db, job.id, item.target, item.tool_name, full_result)
+        with db.begin_nested():
+            propagate_credential_findings(db, job.id, item.target, item.tool_name, full_result)
         summary["credentials_propagated"] = True
 
     # Certificado: extrai SANs → novos subdomínios in-scope.
     if tool_lower in {"sslscan", "testssl"}:
-        propagate_certificate_sans(db, job.id, item.target, item.tool_name, full_result, job)
+        with db.begin_nested():
+            propagate_certificate_sans(db, job.id, item.target, item.tool_name, full_result, job)
         summary["certificate_sans_propagated"] = True
 
     # Frente E: crawl/fuzz → inventário → reinjeção de novos endpoints in-scope.
@@ -1022,15 +1028,17 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
         surface_base = item.target
         if _is_work_item_batch_target(item.target):
             surface_base = str((surface_meta.get("batch_targets") or [job.target_query])[0])
-        summary["surface_expansion"] = expand_attack_surface(
-            db,
-            job.id,
-            surface_base,
-            item.tool_name,
-            full_result,
-            job,
-            execution_context=execution_context,
-        )
+        summary["surface_expansion"] = None
+        with db.begin_nested():
+            summary["surface_expansion"] = expand_attack_surface(
+                db,
+                job.id,
+                surface_base,
+                item.tool_name,
+                full_result,
+                job,
+                execution_context=execution_context,
+            )
         # Make any state_data endpoint updates visible to downstream processors.
         try:
             db.commit()
