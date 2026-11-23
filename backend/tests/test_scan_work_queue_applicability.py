@@ -830,10 +830,13 @@ def test_api_top20_seed_uses_api_inventory_without_zap_config() -> None:
     )
 
     work_items = [obj for obj in added if obj.__class__.__name__ == "ScanWorkItem"]
-    assert created == 20
+    # o seed cria 1 item por skill do catálogo — que evolui (H1-driven)
+    from app.services.api_skill_top20_runner import load_api_top20_skills
+    expected = len(load_api_top20_skills()["skills"])
+    assert created == expected
     assert existing == 0
     assert skipped == 0
-    assert len(work_items) == 20
+    assert len(work_items) == expected
     assert all(item.tool_name == "api-skill-top20" for item in work_items)
     assert all(item.item_metadata["skill_id"].startswith("skill.api.") for item in work_items)
     assert any(item.item_metadata["api_skill_id"] == "skill.api.bola_idor" for item in work_items)

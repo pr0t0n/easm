@@ -133,9 +133,13 @@ def build_scan_work_item(
     )[:120]
     # Fragmento de URL (#/login etc.) não vai para ferramentas — quebra masscan/
     # nmap/httpx e corrompe o target (scan #9: alvo com '#/login' zerou o scan).
+    # Só stripa fragmento de PATH ('#/'); marcadores internos (#easm-wire-,
+    # #hypothesis-drain:) são contratos e ficam intactos.
     _raw_target = str(values.get("target") or "")
-    if "#" in _raw_target and "#easm-wire-" not in _raw_target:
-        values["target"] = _raw_target.split("#", 1)[0].rstrip("/") or _raw_target
+    if "#/" in _raw_target:
+        _clean = _raw_target.split("#/", 1)[0].rstrip("/")
+        if _clean:
+            values["target"] = _clean
     item = ScanWorkItem(**values)
     normalize_work_item_contract(item)
     return item

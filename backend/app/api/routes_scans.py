@@ -28,6 +28,7 @@ from app.models.models import (
     ScanWorkItem, SkillLibrary, ScanIdentity, ScanAuthSession, EvidenceArtifact, OffensiveAsset,
     OffensiveService, OffensiveEndpoint, OffensiveParameter, OffensiveJsAsset, OffensiveApiSpec,
     OffensiveHypothesis, ValidationRun, CoverageItem, RetestRun, PentestOutcomeMetric,
+    JevDecision, ScanValidationMetrics,
     EndpointObservation, ProcessorCheckpoint, ScanExecutionContext,
     FindingAdjudication, ValidationWire, FindingIntelligenceSnapshot, BasJob, ObservedRequest,
 )
@@ -3603,6 +3604,18 @@ def reset_operational_scans(db: Session = Depends(get_db), current_user: User = 
             deleted_validation_runs = (
                 db.query(ValidationRun)
                 .filter(ValidationRun.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            # Orquestrador de qualidade: decisões JEV e métricas por scan
+            # referenciam scan_jobs — limpar no reset operacional.
+            deleted_jev_decisions = (
+                db.query(JevDecision)
+                .filter(JevDecision.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_scan_validation_metrics = (
+                db.query(ScanValidationMetrics)
+                .filter(ScanValidationMetrics.scan_job_id.in_(resettable_scan_ids))
                 .delete(synchronize_session=False)
             )
             # Wires reference work items, evidence and endpoints.  Intelligence
