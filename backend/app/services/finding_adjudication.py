@@ -987,6 +987,38 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
     if latest is not None and latest.dossier_hash == dossier_hash and not force:
         return adjudication_to_dict(latest, wires=_wires_for_adjudication(db, latest.id))
     decision = deterministic_verdict(dossier)
+
+    # P1 (orquestrador): evidence_bar executável — confirmed exige evidência
+    # forte da família (pack). FP-firewall: sem barra satisfeita, rebaixa.
+    bar_result: dict[str, Any] = {}
+    try:
+        from app.services.orchestrator_quality import apply_bar_to_verdict, evaluate_evidence_bar
+        from app.services.vuln_family import classify_family
+
+        _det0 = dict(getattr(finding, "details", None) or {})
+        _fam = str(_det0.get("vuln_family") or "") or classify_family(
+            title=str(getattr(finding, "title", "") or ""), tool=str(getattr(finding, "tool", "") or "")
+        )
+        bar_result = evaluate_evidence_bar(db, _fam, dossier)
+        decision = apply_bar_to_verdict(decision, bar_result)
+    except Exception:
+        pass
+
+    # P3 (orquestrador, shadow): JEV arbitra borderline da barra — só registra
+    # (jev_decisions) até a calibração atingir concordância; não muda veredito.
+    try:
+        from app.services.decision_port import decide as _jev_decide
+
+        _jev_decide(
+            question_id="evidence_bar_satisfied",
+            kind="noul",
+            question="Does the dossier evidence satisfy this family's evidence bar (strong evidence present)?",
+            state={"bar": bar_result, "verdict": decision.get("verdict"), "reason": decision.get("reason_code")},
+            scan_id=job_id,
+            context={"finding_id": finding_id, "stage": "shadow"},
+        )
+    except Exception:
+        pass
     # Findings puramente informacionais (fingerprint, tecnologia detectada,
     # porta aberta) não têm vetor exploitável a validar — exigir proof pack /
     # baseline-vs-exploit deles (scan #2: 11 info → blocked) é categoria
@@ -1112,6 +1144,7 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
             "single_judge": "deterministic_evidence_gate",
             "shadow_mode": bool(getattr(settings, "finding_adjudication_shadow_mode", True)),
             "jev_interpretation": jev_interpretation_meta or None,
+            "evidence_bar": bar_result or None,
         },
     )
     db.add(adjudication)

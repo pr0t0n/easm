@@ -2394,6 +2394,40 @@ def admin_change_user_password(user_id: int, payload: dict, db: Session = Depend
     return {"ok": True}
 
 
+@router.get("/admin/skill-pack-health")
+def admin_skill_pack_health(
+    current_user: User = Depends(require_admin),
+):
+    """Saúde dos skill packs (orquestrador): precision por família, FP events,
+    profundidade H1 e propostas pendentes."""
+    from app.db.session import SessionLocal
+    from app.models.models import FamilySkillPack, PolicyProposal
+
+    db = SessionLocal()
+    try:
+        packs = db.query(FamilySkillPack).all()
+        pending = db.query(PolicyProposal).filter(PolicyProposal.status == "pending").count()
+        return {
+            "packs_total": len(packs),
+            "policy_proposals_pending": int(pending),
+            "families": [
+                {
+                    "family": p.family,
+                    "precision": float(p.precision or 0.0),
+                    "outcomes_validated": int(p.outcomes_validated or 0),
+                    "fp_events": int(p.fp_events or 0),
+                    "quality_score": float(p.quality_score or 0.0),
+                    "h1_depth": int(p.h1_depth or 0),
+                    "platform_complete": bool(p.platform_complete),
+                    "payloads": len(list(p.payloads or [])),
+                }
+                for p in sorted(packs, key=lambda r: (float(r.precision or 0), -int(r.fp_events or 0)))
+            ],
+        }
+    finally:
+        db.close()
+
+
 @router.get("/admin/scan-validation-metrics/{scan_id}")
 def admin_scan_validation_metrics(
     scan_id: int,

@@ -588,7 +588,39 @@ class FamilySkillPack(Base):
     sources: Mapped[list] = mapped_column(JSONB, default=list)         # learning ids H1
     quality_score: Mapped[float] = mapped_column(Float, default=0.0)   # média dos Scores do Factory
     h1_depth: Mapped[int] = mapped_column(Integer, default=0)          # nº de fontes H1 no pack
+    precision: Mapped[float] = mapped_column(Float, default=0.0)       # confirmed/(confirmed+refuted) — retro-feed
+    outcomes_validated: Mapped[int] = mapped_column(Integer, default=0)
+    fp_events: Mapped[int] = mapped_column(Integer, default=0)
     platform_complete: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+
+class PolicyProposal(Base):
+    """Mudança de policy/deep-dive proposta pelo retro-feed do orquestrador.
+    Proposta NUNCA é auto-aplicada — aprovação humana (ou JEV calibrado)."""
+
+    __tablename__ = "policy_proposals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    family: Mapped[str] = mapped_column(String(60), index=True)
+    kind: Mapped[str] = mapped_column(String(40), default="policy", index=True)  # policy | deepen_pack
+    current_value: Mapped[str] = mapped_column(Text, default="")
+    proposed_value: Mapped[str] = mapped_column(Text, default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending/accepted/rejected
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class JevQuestionCalibration(Base):
+    """Limiar recomendado por question_id (calculado do shadow jev×rule)."""
+
+    __tablename__ = "jev_question_calibration"
+
+    question_id: Mapped[str] = mapped_column(String(120), primary_key=True)
+    recommended_threshold: Mapped[float] = mapped_column(Float, default=0.6)
+    concordance: Mapped[float] = mapped_column(Float, default=0.0)
+    samples: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
 

@@ -288,6 +288,31 @@ def enrich_finding_with_gate(
         details["original_severity"] = original_sev
         details["severity_context_override"] = f"{original_sev} → {ctx_sev} (por contexto de endpoint)"
 
+    # P3 (orquestrador, shadow): probabilidade de FP na criação — só registrada
+    # (jev_decisions, stage=creation); quando calibrada, vira gate de hipótese.
+    try:
+        from app.services.decision_port import decide as _jev_decide
+        _fp = _jev_decide(
+            question_id="fp_likelihood",
+            kind="score",
+            question="Rate 1-10 how likely this finding is a false positive given title, tool, and evidence.",
+            state={
+                "title": title[:200],
+                "tool": str(tool_name or ""),
+                "severity": str(finding.get("severity") or ""),
+                "evidence": str(details.get("evidence") or "")[:300],
+            },
+            scale_max=10,
+            context={"stage": "creation", "tool": str(tool_name or "")},
+        )
+        details["fp_likelihood_shadow"] = {
+            "value": _fp.get("value"),
+            "probability": _fp.get("probability"),
+            "source": _fp.get("source"),
+        }
+    except Exception:
+        pass
+
     try:
         from app.services.finding_quality_gate import adjudicate_finding
         v_status, adjusted_sev, details = adjudicate_finding(

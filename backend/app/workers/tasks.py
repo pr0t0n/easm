@@ -9100,6 +9100,15 @@ def sweep_orphan_candidates(self, scan_id: int) -> dict[str, Any]:
             metrics = compute_scan_validation_metrics(db, job.id)
         except Exception as exc:  # noqa: BLE001
             metrics = {"error": str(exc)[:120]}
+        # P2+P4 (orquestrador): retro-feed de precision por família nos packs,
+        # propostas de policy p/ packs fracos e calibração de limiares JEV.
+        try:
+            from app.services.orchestrator_quality import calibrate_jev_thresholds, retrofeed_scan
+            retro = retrofeed_scan(db, job.id)
+            calib = calibrate_jev_thresholds(db, min_samples=15)
+            metrics["orchestrator"] = {"retrofeed": retro, "jev_calibrated": len(calib)}
+        except Exception:  # noqa: BLE001
+            pass
 
         # Fase 5: seed sqlmap enumeration para findings SQLi confirmed.
         # Quando existe SQLi validated/confirmed e active_exploit_authorized=True,

@@ -38,6 +38,21 @@ def _backend() -> str:
 def _threshold(question_id: str, override: float | None) -> float:
     if override is not None:
         return float(override)
+    # calibração do orquestrador (shadow jev×rule) tem prioridade sobre o default
+    try:
+        from app.models.models import JevQuestionCalibration
+        from app.db.session import SessionLocal
+        _db = SessionLocal()
+        try:
+            row = _db.query(JevQuestionCalibration).filter(
+                JevQuestionCalibration.question_id == question_id
+            ).first()
+            if row is not None:
+                return float(row.recommended_threshold)
+        finally:
+            _db.close()
+    except Exception:
+        pass
     defaults = dict(getattr(settings, "jev_decision_thresholds", None) or {})
     return float(defaults.get(question_id) or getattr(settings, "jev_decision_threshold", 0.6) or 0.6)
 
