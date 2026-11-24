@@ -14,15 +14,40 @@ from sqlalchemy.orm import Session
 
 # Catálogo-alvo: classes que um pentest web/API deveria cobrir.
 # (exclui dos/outros/misconfiguration genérico — não são "técnicas testáveis")
-METHODOLOGY_FAMILIES: list[str] = [
-    "xss", "sqli", "rce", "ssrf", "idor", "broken_access_control", "auth_bypass",
-    "jwt_oauth", "csrf", "open_redirect", "lfi", "path_traversal", "xxe",
-    "file_upload", "deserialization", "subdomain_takeover", "cors",
-    "header_injection", "race_condition", "graphql_api", "business_logic",
-    "info_exposure", "secrets", "security_headers", "tls_ssl", "vulnerable_dependency",
-    "nosql_injection", "websocket", "mass_assignment", "bola_bfla",
-    "excessive_data_exposure", "prototype_pollution", "type_juggling",
-]
+# Fonte única: app.services.test_families (registro canônico de famílias).
+def _load_methodology_families() -> list[str]:
+    try:
+        from app.services.test_families import methodology_family_ids
+
+        families = methodology_family_ids()
+        if families:
+            return families
+    except Exception:
+        pass
+    # Fallback estático (import circular / boot parcial).
+    return [
+        "xss", "sqli", "rce", "ssrf", "idor", "broken_access_control", "auth_bypass",
+        "jwt_oauth", "csrf", "open_redirect", "lfi", "path_traversal", "xxe",
+        "file_upload", "deserialization", "subdomain_takeover", "cors",
+        "header_injection", "race_condition", "graphql_api", "business_logic",
+        "info_exposure", "secrets", "security_headers", "tls_ssl", "vulnerable_dependency",
+        "nosql_injection", "websocket", "mass_assignment", "bola_bfla",
+        "excessive_data_exposure", "prototype_pollution", "type_juggling",
+    ]
+
+
+METHODOLOGY_FAMILIES: list[str] = _load_methodology_families()
+
+
+def _canonical_family(value: str) -> str:
+    """Normaliza qualquer id legado (lfi, tls_ssl, cors…) para o id canônico."""
+    v = "lfi" if value == "lfri" else value
+    try:
+        from app.services.test_families import canonical_family_id
+
+        return canonical_family_id(v)
+    except Exception:
+        return v
 
 
 def compute_methodology_coverage(db: Session, scan_id: int) -> dict:
@@ -38,9 +63,6 @@ def compute_methodology_coverage(db: Session, scan_id: int) -> dict:
     # ACHADOS e marcava como "não testado" classes cujas ferramentas de fato
     # rodaram (ex.: dalfox=XSS, sqlmap=SQLi, nuclei-auth-bypass=Auth Bypass,
     # nuclei-lfi=LFI) mas não produziram achado — o oposto de transparência.
-    def _canonical_family(value: str) -> str:
-        return "lfi" if value == "lfri" else value
-
     etr_rows = (
         db.query(ExecutedToolRun.tool_name)
         .filter(

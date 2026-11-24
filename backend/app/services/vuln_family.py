@@ -46,6 +46,18 @@ FAMILY_LABELS: dict[str, str] = {
     "excessive_data_exposure": "Exposição Excessiva de Dados (API)",
     "prototype_pollution": "Prototype Pollution (JS)",
     "type_juggling": "Type Juggling (PHP)",
+    # ── Famílias canônicas (test_families.py) — unificação de nomenclatura ──
+    "recon": "Reconhecimento & Discovery",
+    "fuzzing": "Fuzzing / Content Discovery",
+    "user_enum": "Enumeração de Usuários",
+    "weak_encoding": "Encoding Fraco / Uso Indevido de Criptografia",
+    "rate_limiting": "Rate Limiting / Consumo de Recurso",
+    "cloud_exposure": "Exposição Cloud / S3",
+    "tls_certificate": "SSL/TLS & Certificado",
+    "http_request_smuggling": "HTTP Request Smuggling",
+    "prompt_injection": "Prompt Injection (LLM)",
+    "web_cache": "Web Cache Poisoning / Deception",
+    "ssti": "Server-Side Template Injection (SSTI)",
     "outros": "Outros",
 }
 
@@ -114,8 +126,21 @@ _TOOL_HINTS: dict[str, str] = {
     "nuclei-swagger": "info_exposure",
     "nuclei-headers": "security_headers", "nuclei-takeover": "subdomain_takeover",
     "nuclei-crlf": "header_injection", "nuclei-csrf": "csrf", "wapiti": "business_logic",
+    "nuclei-clickjacking": "clickjacking", "nuclei-race": "race_condition",
+    "nuclei-cloud": "cloud_exposure", "nuclei-auth-bypass": "auth_bypass",
+    "nuclei-deserialization": "deserialization", "nuclei-ssti": "rce",
     "trivy": "vulnerable_dependency", "retire": "vulnerable_dependency",
     "nikto": "misconfiguration",
+    # Probes/verificadores ativos da plataforma (uma família cada)
+    "nosql_probe": "nosql_injection", "api_probe": "excessive_data_exposure",
+    "bola_probe": "bola_bfla", "business_logic_probe": "business_logic",
+    "bl-test": "business_logic", "weak_secret_probe": "auth_bypass",
+    "cache_deception_validator": "web_cache", "websocket_probe": "websocket",
+    "type_juggling_probe": "type_juggling", "user_enum_probe": "user_enum",
+    "prototype_pollution_probe": "prototype_pollution",
+    "smuggling_probe": "http_request_smuggling",
+    "prompt-injection-probe": "prompt_injection",
+    "interactsh-client": "ssrf", "xss-verification-probe": "xss",
 }
 
 
@@ -206,6 +231,18 @@ FAMILY_DESCRIPTIONS: dict[str, str] = {
     "websocket": "Falha em WebSocket: ausência de autenticação/validação de origem no handshake ou injeção no canal. Impacto: acesso não autorizado ao canal e abuso de mensagens.",
     "prototype_pollution": "Prototype Pollution (JS): entrada altera o protótipo de objetos (__proto__). Impacto: bypass de lógica, DoS e, encadeado, RCE no Node.",
     "type_juggling": "Type Juggling (PHP): comparações soltas (==) permitem bypass de checagens (ex.: senha/hash). Impacto: bypass de autenticação.",
+    # ── Famílias canônicas adicionadas na unificação (test_families.py) ──
+    "recon": "Reconhecimento & Discovery: enumeração de subdomínios, portas/serviços, endpoints, parâmetros e fingerprint. É a base de todas as demais famílias — superfície não descoberta não é testada.",
+    "fuzzing": "Fuzzing / Content Discovery: descoberta de conteúdo e parâmetros ocultos com wordlists calibradas ao stack. Impacto: expõe superfície que alimenta as famílias de vulnerabilidade.",
+    "user_enum": "Enumeração de Usuários: respostas diferenciais (mensagem/status/timing) revelam se uma conta existe. Impacto: habilita ataques direcionados de credencial e phishing.",
+    "weak_encoding": "Encoding Fraco / Crypto Misuse: dado sensível protegido apenas por encoding reversível (base64) ou hash fraco. Impacto: leitura/forja de artefatos de sessão.",
+    "rate_limiting": "Rate Limiting / Consumo de Recurso: ausência de limite em endpoint sensível (login, OTP, reset). Impacto: brute force viável, abuso de recurso.",
+    "cloud_exposure": "Exposição Cloud/S3: bucket ou metadata acessível sem autenticação. Impacto: vazamento de dados e credenciais de infraestrutura.",
+    "tls_certificate": "SSL/TLS & Certificado: protocolo/cifra fraca ou certificado inválido/expirado. Impacto: interceptação e adulteração de tráfego (MITM).",
+    "http_request_smuggling": "HTTP Request Smuggling: dessincronização entre borda e origem no parsing de Content-Length/Transfer-Encoding. Impacto: envenenamento de cache, bypass de controles da borda, sequestro de requisições.",
+    "prompt_injection": "Prompt Injection (LLM): instruções injetadas desviam o comportamento de features de IA. Impacto: vazamento de system prompt, ações não previstas pelo fluxo.",
+    "web_cache": "Web Cache Poisoning/Deception: entrada unkeyed envenena resposta cacheada servida a outros usuários. Impacto: XSS/redirect em massa via CDN.",
+    "ssti": "Server-Side Template Injection: entrada avaliada pelo motor de templates. Impacto: execução de código no servidor (família RCE).",
 }
 
 

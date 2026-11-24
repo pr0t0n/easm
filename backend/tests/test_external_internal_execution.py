@@ -339,7 +339,7 @@ def test_skill_probe_seed_uses_internal_session_context(monkeypatch) -> None:
     monkeypatch.setattr(
         skill_execution_engine,
         "get_skill_by_id",
-        lambda skill_id: {"phase_ids": ["P13"]} if skill_id == "skill.idor_object_authorization" else None,
+        lambda skill_id: {"phase_ids": ["P13"]} if skill_id == "skill.family.idor" else None,
     )
 
     class Query:

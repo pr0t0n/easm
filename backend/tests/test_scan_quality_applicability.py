@@ -66,8 +66,9 @@ def test_agent_runtime_success_attributes_required_phase_skill():
 
     attributed, executed = _skill_runtime_attribution(job)
 
-    assert "skill.recon.subdomain_enumeration" in attributed
-    assert "skill.recon.subdomain_enumeration" in executed
+    # ids canônicos de família (skill.recon.subdomain_enumeration → skill.family.recon)
+    assert "skill.family.recon" in attributed
+    assert "skill.family.recon" in executed
 
 
 def test_aggressive_depth_requirements_expose_shallow_stored_xss_flow():
@@ -275,3 +276,46 @@ def test_p13_attribution_requirement_met_when_real_object_evidence_present():
     by_id = {row["id"]: row for row in requirements["requirements"]}
     assert by_id["p13_access_control_business_logic_matrix"]["status"] == "met"
     assert by_id["p13_cross_identity_object_attribution_verified"]["status"] == "met"
+
+
+def test_processor_checkpoints_atribuem_familias_executadas():
+    from unittest.mock import MagicMock
+
+    from app.services.scan_quality import _skill_processor_attribution
+
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        ("nosql-probe", "completed"),
+        ("websocket-probe", "blocked_missing_context"),
+        ("ferramenta-desconhecida", "completed"),
+    ]
+    job = SimpleNamespace(id=17)
+
+    attributed, executed = _skill_processor_attribution(db, job)
+
+    # probe completed credita família como executada (M2 — módulos se falam)
+    assert "skill.family.nosql_injection" in attributed
+    assert "skill.family.nosql_injection" in executed
+    # probe não concluído só atribui (não conta como técnica exercitada)
+    assert "skill.family.websocket" in attributed
+    assert "skill.family.websocket" not in executed
+    # processor sem família mapeada é ignorado
+    assert len(attributed) == 2
+
+
+def test_api_probe_credita_mass_assignment_e_excessive_data_exposure():
+    from unittest.mock import MagicMock
+
+    from app.services.scan_quality import _skill_processor_attribution
+
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        ("api-probe", "completed"),
+    ]
+
+    attributed, executed = _skill_processor_attribution(db, SimpleNamespace(id=17))
+
+    # o probe emite findings das DUAS famílias (api_probe.py) — creditar só a
+    # primária criava falso gap de excessive_data_exposure
+    assert "skill.family.mass_assignment" in executed
+    assert "skill.family.excessive_data_exposure" in executed

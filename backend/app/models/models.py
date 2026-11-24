@@ -585,6 +585,7 @@ class FamilySkillPack(Base):
     manual_techniques: Mapped[list] = mapped_column(JSONB, default=list)  # nunca auto-executadas
     validators: Mapped[list] = mapped_column(JSONB, default=list)      # tool/profile/estágio
     evidence_bar: Mapped[dict] = mapped_column(JSONB, default=dict)    # o que conta como prova
+    smell_rules: Mapped[list] = mapped_column(JSONB, default=list)     # padrão→follow-up (opportunity engine)
     sources: Mapped[list] = mapped_column(JSONB, default=list)         # learning ids H1
     quality_score: Mapped[float] = mapped_column(Float, default=0.0)   # média dos Scores do Factory
     h1_depth: Mapped[int] = mapped_column(Integer, default=0)          # nº de fontes H1 no pack
@@ -1639,3 +1640,22 @@ class BasNetworkSegmentTag(Base):
     controls: Mapped[list] = mapped_column(JSONB, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+
+class ScanStateShard(Base):
+    """Shards de estado do scan fora do JSONB quente (M6).
+
+    O state_data de scan_jobs (~665 KB em scans grandes) era atualizado por
+    read-modify-write sob lock da linha — cada flip de status de postprocessor
+    segurava a hot row. Chaves de alta frequência (ledger de postprocessors,
+    done markers) vivem aqui: uma linha por chave, upsert sem tocar scan_jobs.
+    """
+
+    __tablename__ = "scan_state_shards"
+
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), primary_key=True)
+    shard_key: Mapped[str] = mapped_column(String(240), primary_key=True)
+    value: Mapped[dict] = mapped_column(JSONB, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
+
+    scan_job = relationship("ScanJob")

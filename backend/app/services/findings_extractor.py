@@ -529,8 +529,12 @@ def _extract_nmap_findings(
 
     # Extract open ports — match PORT/PROTO  STATE  SERVICE [VERSION]
     # Stop version at any trailing NSE script output (e.g., |_http-server-header:...)
+    # IMPORTANTE: o separador antes do grupo de versão NÃO pode ser \s+ — \s
+    # casa \n e faria a versão engolir a linha da porta seguinte (observado no
+    # scan #17: "2000/tcp open tcpwrapped" capturou "5060/tcp open tcpwrapped"
+    # como versão e a porta 5060 sumiu do resultado). Apenas espaços/tabs.
     port_pattern = re.compile(
-        r"^(\d+)/(tcp|udp)\s+(open)\s+(\S+)(?:\s+([^\n|]+?))?(?:\s*\|.*)?$",
+        r"^(\d+)/(tcp|udp)\s+(open)\s+(\S+)(?:[ \t]+([^\n|]+?))?(?:[ \t]*\|.*)?$",
         re.MULTILINE,
     )
     open_ports: list[dict] = []
@@ -546,22 +550,33 @@ def _extract_nmap_findings(
         # Skip generic placeholders as "versions"
         if version.lower() in ("", "tcpwrapped", "unknown", service.lower()):
             version = ""
+        # tcpwrapped = handshake TCP completou mas o serviço encerrou sem
+        # banner. NÃO é prova de serviço exposto — exige sonda RAW (nc/ncat)
+        # antes de qualquer conclusão. Nunca gera "versão exposta".
+        tcpwrapped = service.lower() == "tcpwrapped"
+        if tcpwrapped:
+            version = ""
         open_ports.append({
             "port": port_num,
             "proto": proto,
             "service": service,
             "version": version,
+            "tcpwrapped": tcpwrapped,
         })
 
     if open_ports:
+        tcpwrapped_ports = [p for p in open_ports if p["tcpwrapped"]]
+        confirmed_ports = [p for p in open_ports if not p["tcpwrapped"]]
         ports_summary = ", ".join(
             f"{p['port']}/{p['proto']} ({p['service']})" for p in open_ports
         )
-        interesting = [p for p in open_ports if p["port"] not in (80, 443)]
+        # tcpwrapped é inconclusivo: não eleva severidade nem entra em
+        # "interesting" — o que conta como exposição é o confirmado.
+        interesting = [p for p in confirmed_ports if p["port"] not in (80, 443)]
         severity = "medium" if interesting else "info"
 
         # Server version disclosure
-        version_disclosures = [p for p in open_ports if p["version"]]
+        version_disclosures = [p for p in open_ports if p["version"] and not p["tcpwrapped"]]
         if version_disclosures:
             for p in version_disclosures:
                 findings.append({
@@ -583,22 +598,52 @@ def _extract_nmap_findings(
                     },
                 })
 
-        findings.append({
-            "title": f"Portas abertas detectadas: {target} ({len(open_ports)} porta{'s' if len(open_ports) > 1 else ''})",
-            "severity": severity,
-            "risk_score": 4 if interesting else 1,
-            "source_worker": "recon",
-            "details": {
-                "node": "recon",
-                "step": step_name,
-                "asset": target,
-                "tool": "nmap",
-                "evidence": ports_summary,
-                "open_ports": open_ports,
-                "interesting_ports": interesting,
-                "owasp_category": "A05:2021 Security Misconfiguration" if interesting else "",
-            },
-        })
+        aggregate_details: dict[str, Any] = {
+            "node": "recon",
+            "step": step_name,
+            "asset": target,
+            "tool": "nmap",
+            "evidence": ports_summary,
+            "open_ports": open_ports,
+            "interesting_ports": interesting,
+            "owasp_category": "A05:2021 Security Misconfiguration" if interesting else "",
+        }
+        if tcpwrapped_ports:
+            tw_list = ", ".join(f"{p['port']}/{p['proto']}" for p in tcpwrapped_ports)
+            aggregate_details["tcpwrapped_ports"] = tcpwrapped_ports
+            aggregate_details["needs_raw_probe"] = True
+            aggregate_details["verification_status"] = "candidate"
+            aggregate_details["evidence"] = (
+                f"{ports_summary} — ATENÇÃO: {tw_list} tcpwrapped (handshake TCP "
+                "completa, mas o serviço encerrou sem banner; pode ser WAF/IPS, "
+                "honeypot ou serviço que exige probe específico). NÃO é prova de "
+                "serviço exposto — requer sonda RAW antes de concluir."
+            )
+            aggregate_details["manual_next_steps"] = [
+                f"Sonda RAW: nc -z -v -w3 {target} {p['port']} 2>&1" for p in tcpwrapped_ports
+            ] + [
+                f"Banner grab: ncat -v -w3 {target} {p['port']} </dev/null" for p in tcpwrapped_ports
+            ] + [
+                f"nmap -sV -Pn --version-all -p {p['port']} {target}" for p in tcpwrapped_ports
+            ]
+
+        if not confirmed_ports:
+            # Tudo tcpwrapped: não há porta confirmada — título honesto, info.
+            findings.append({
+                "title": f"Portas inconclusivas (tcpwrapped): {target} ({len(open_ports)} porta{'s' if len(open_ports) > 1 else ''})",
+                "severity": "info",
+                "risk_score": 1,
+                "source_worker": "recon",
+                "details": aggregate_details,
+            })
+        else:
+            findings.append({
+                "title": f"Portas abertas detectadas: {target} ({len(confirmed_ports)} porta{'s' if len(confirmed_ports) > 1 else ''})",
+                "severity": severity,
+                "risk_score": 4 if interesting else 1,
+                "source_worker": "recon",
+                "details": aggregate_details,
+            })
 
     # NSE vuln script results — parse port-contextual CVE blocks
     # Split output into per-port blocks so each CVE is linked to its port/service
@@ -607,7 +652,7 @@ def _extract_nmap_findings(
     # Build a map: port_info → [cve_ids found in its NSE block]
     # Strategy: split output on port header lines, then scan each block for CVEs
     port_block_pattern = re.compile(
-        r"^(\d+)/(tcp|udp)\s+open\s+(\S+)(?:\s+([^\n|]+))?",
+        r"^(\d+)/(tcp|udp)\s+open\s+(\S+)(?:[ \t]+([^\n|]+))?",
         re.MULTILINE,
     )
 
@@ -2953,6 +2998,26 @@ def persist_finding_dicts(
         except Exception:
             pass
 
+        # ── Conector família↔finding (M2): probes que setam vuln_family mas
+        # não vêm de work item (source_item=None) ficavam sem skill_context —
+        # a provenance de aprendizado e a leitura por família os perdia.
+        if details.get("vuln_family") and not dict(details.get("skill_context") or {}).get("skill_ids"):
+            try:
+                from app.services.test_families import canonical_family_id
+
+                _fam = canonical_family_id(details.get("vuln_family"))
+                if _fam:
+                    _sid = f"skill.family.{_fam}"
+                    details["skill_context"] = {
+                        "skill_ids": [_sid],
+                        "skill_id": _sid,
+                        "skill_consultation_ids": [],
+                        "skill_attribution": "vuln_family_details",
+                        "phase_id": str(details.get("phase_id") or ""),
+                    }
+            except Exception:
+                pass
+
         if not title or not domain_col:
             continue
         details["dedup_title_key"] = _finding_dedup_title_key(title, details)
@@ -3193,6 +3258,17 @@ def persist_finding_dicts(
         if source_item is not None and v_status in ("candidate", "hypothesis") and not _poc_scheduled:
             try:
                 _seed_verification_work_item(db, job, source_item, finding, tool_col, finding_url)
+            except Exception:
+                pass
+
+        # ── Motor de Oportunidade: seguir o cheiro além do plano ────────────
+        # Smell rules (opportunity_engine) emitem follow-ups fora do grafo fixo
+        # de fases — ex.: SSH exposto → nmap-ssh-audit; ACAO:* → nuclei-cors.
+        if source_item is not None:
+            try:
+                from app.services.opportunity_engine import seed_opportunity_work_items
+
+                seed_opportunity_work_items(db, job, source_item, finding)
             except Exception:
                 pass
 
@@ -3962,14 +4038,36 @@ def _seed_verification_work_item(
     title_lower = str(finding.title or "").lower()
     verify_tool = _VERIFICATION_TOOL_MAP.get(tool.lower(), "nuclei")
 
+    # Porta tcpwrapped/inconclusiva: a verificação correta é a sonda RAW
+    # (nc -z), não scanner web. Um item por porta, alvo host:port — o profile
+    # nc_probe renderiza {host} e {port} a partir do alvo.
+    _f_details = dict(getattr(finding, "details", None) or {})
+    verify_targets: list[str] = []
+    _tw_ports = [
+        int(p["port"])
+        for p in list(_f_details.get("tcpwrapped_ports") or [])
+        if isinstance(p, dict) and str(p.get("port") or "").isdigit()
+    ][:5]
+    if _tw_ports:
+        from urllib.parse import urlparse as _urlparse_probe
+
+        _host = _urlparse_probe(target if "://" in target else f"https://{target}").hostname
+        _host = _host or target.split("/")[0].split(":")[0]
+        if _host:
+            verify_tool = "nc-probe"
+            verify_targets = [f"{_host}:{_port}" for _port in _tw_ports]
+    if not verify_targets:
+        verify_targets = [target]
+
     # Title-based override
-    for kw, vt in _TITLE_VERIFICATION:
-        if kw in title_lower:
-            verify_tool = vt
-            break
+    if verify_tool != "nc-probe":
+        for kw, vt in _TITLE_VERIFICATION:
+            if kw in title_lower:
+                verify_tool = vt
+                break
 
     # CVE specific → nuclei with CVE template
-    if finding.cve and finding.cve.startswith("CVE-"):
+    if verify_tool != "nc-probe" and finding.cve and finding.cve.startswith("CVE-"):
         cve_slug = finding.cve.lower().replace("-", "-")
         verify_tool = f"nuclei-{cve_slug}"
 
@@ -4027,42 +4125,43 @@ def _seed_verification_work_item(
     base_priority = int(source_item.priority or 100)
     verify_priority = max(1, base_priority - 5)
 
-    # Check dedup
-    already = db.query(ScanWorkItem.id).filter(
-        ScanWorkItem.scan_job_id == job.id,
-        ScanWorkItem.phase_id == phase_id,
-        ScanWorkItem.tool_name == verify_tool[:120],
-        ScanWorkItem.target == target[:500],
-    ).first()
-    if already:
-        return
+    for verify_target in verify_targets:
+        # Check dedup
+        already = db.query(ScanWorkItem.id).filter(
+            ScanWorkItem.scan_job_id == job.id,
+            ScanWorkItem.phase_id == phase_id,
+            ScanWorkItem.tool_name == verify_tool[:120],
+            ScanWorkItem.target == verify_target[:500],
+        ).first()
+        if already:
+            continue
 
-    verify_item = build_scan_work_item(
-        parent_work_item=source_item,
-        derivation_kind="verification",
-        scan_job_id=job.id,
-        phase_id=phase_id,
-        target=target[:500],
-        tool_name=verify_tool[:120],
-        profile=_tool_profile(verify_tool)[:120],
-        resource_class=rc,
-        priority=verify_priority,
-        status="queued",
-        max_attempts=1,  # verification runs once; no retry
-        item_metadata=apply_phase_tool_metadata(meta, phase_id, verify_tool[:120], source="evidence_gate_stage2"),
-        created_at=__import__("datetime").datetime.now(),
-        updated_at=__import__("datetime").datetime.now(),
-    )
-    # The queue uniqueness contract covers every status, not only active
-    # items. A terminal validator is still evidence that this exact
-    # phase/tool/target was already scheduled. Use a savepoint as a final
-    # concurrency guard so a duplicate can never roll back the finding that
-    # requested validation.
-    try:
-        from sqlalchemy.exc import IntegrityError
+        verify_item = build_scan_work_item(
+            parent_work_item=source_item,
+            derivation_kind="verification",
+            scan_job_id=job.id,
+            phase_id=phase_id,
+            target=verify_target[:500],
+            tool_name=verify_tool[:120],
+            profile=_tool_profile(verify_tool)[:120],
+            resource_class=rc,
+            priority=verify_priority,
+            status="queued",
+            max_attempts=1,  # verification runs once; no retry
+            item_metadata=apply_phase_tool_metadata(meta, phase_id, verify_tool[:120], source="evidence_gate_stage2"),
+            created_at=__import__("datetime").datetime.now(),
+            updated_at=__import__("datetime").datetime.now(),
+        )
+        # The queue uniqueness contract covers every status, not only active
+        # items. A terminal validator is still evidence that this exact
+        # phase/tool/target was already scheduled. Use a savepoint as a final
+        # concurrency guard so a duplicate can never roll back the finding that
+        # requested validation.
+        try:
+            from sqlalchemy.exc import IntegrityError
 
-        with db.begin_nested():
-            db.add(verify_item)
-            db.flush()
-    except IntegrityError:
-        return
+            with db.begin_nested():
+                db.add(verify_item)
+                db.flush()
+        except IntegrityError:
+            continue

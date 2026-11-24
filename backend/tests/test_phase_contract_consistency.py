@@ -36,12 +36,13 @@ def test_p12_contract_tracks_reflected_and_stored_xss_separately() -> None:
     from app.services.offensive_operator_core import PHASE_CONTRACTS, PHASE_TOOL_BINDINGS
 
     p12 = PHASE_CONTRACTS["P12"]
-    assert "skill.vuln.xss" in p12["required_skills"]
-    assert "skill.stored_xss_testing" in p12["required_skills"]
+    # Stored XSS é técnica da família canônica xss (skill.family.xss) — os ids
+    # legados skill.vuln.xss / skill.stored_xss_testing convergem para ela.
+    assert "skill.family.xss" in p12["required_skills"]
     assert "dalfox" in p12["required_tools"]
     assert "curl" in p12["optional_tools"]
-    assert PHASE_TOOL_BINDINGS["P12"]["dalfox"] == ["skill.vuln.xss"]
-    assert PHASE_TOOL_BINDINGS["P12"]["curl"] == ["skill.stored_xss_testing"]
+    assert PHASE_TOOL_BINDINGS["P12"]["dalfox"] == ["skill.family.xss"]
+    assert PHASE_TOOL_BINDINGS["P12"]["curl"] == ["skill.family.xss"]
 
 
 def test_p12_validator_does_not_complete_stored_xss_without_mutation_flow() -> None:
@@ -105,8 +106,12 @@ def test_p12_validator_accepts_stored_xss_request_response_coverage() -> None:
             ],
         },
         {
-            "skill.vuln.xss": {"status": "completed"},
-            "skill.stored_xss_testing": {"status": "completed"},
+            # Todas as famílias primárias de P12 cobertas (a fase só completa
+            # quando cada família required tem cobertura completed).
+            "skill.family.xss": {"status": "completed"},
+            "skill.family.http_request_smuggling": {"status": "completed"},
+            "skill.family.web_cache": {"status": "completed"},
+            "skill.family.prototype_pollution": {"status": "completed"},
         },
     )
 

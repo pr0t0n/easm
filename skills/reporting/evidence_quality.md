@@ -1,5 +1,7 @@
 ---
 skill_id: "skill.reporting.evidence_quality"
+superseded_by: skill.family.reporting
+family_id: reporting
 name: "Evidence Quality Assessment and Report Generation"
 version: "1.0.0"
 category: "reporting"

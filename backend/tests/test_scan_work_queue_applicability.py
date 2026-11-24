@@ -988,3 +988,24 @@ def test_masscan_requires_aggressive_profile_or_crown_jewel() -> None:
     assert standard["reason"] == "full_tcp_requires_aggressive_profile_or_crown_jewel"
     assert aggressive["applicable"] is True
     assert aggressive["reason"] == "full_tcp_authorized_by_aggressive_profile"
+
+
+def test_nc_probe_isento_do_gate_de_superficie_http() -> None:
+    # Caso real scan #17 (2026-11-24): datasearch.anac.gov.br:2000 foi skipped
+    # com "no_http_surface:tcp_closed" — mas a sonda RAW nc existe exatamente
+    # para portas SEM superfície HTTP (refutar/confirmar tcpwrapped).
+    state = _state_for(
+        "datasearch.anac.gov.br:2000",
+        {"status": "tcp_closed", "open_ports": [], "http": [], "reason": "no web ports"},
+    )
+
+    decision = validate_skill_applicability(
+        "P09",
+        "skill.family.recon",
+        "nc-probe",
+        "datasearch.anac.gov.br:2000",
+        state,
+        at="dispatch",
+    )
+
+    assert decision["applicable"] is True

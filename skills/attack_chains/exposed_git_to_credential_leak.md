@@ -1,5 +1,7 @@
 ---
 skill_id: skill.chain.exposed_git_to_credential_leak
+superseded_by: skill.family.secrets
+family_id: secrets
 name: Exposed Git Repository to Credential Leak Chain
 version: 1.0.0
 category: attack_chains

@@ -197,34 +197,18 @@ def _scan_execution_preflight(scan_id: int) -> dict[str, Any] | None:
 
 
 def _patch_scan_state(db: Session, scan_id: int, patch: dict[str, Any]) -> ScanJob | None:
-    """Apply only changed state keys under a row lock.
+    """Apply only changed state keys under a row lock, with lock retry.
 
     Work-item post-processors can run for minutes. Assigning the full
     ``job.state_data`` snapshot afterwards erases qualification and queue
     updates committed by other workers in the meantime. Patch-on-fresh-state
     makes these hooks composable without turning the JSON document into a
-    last-writer-wins race.
+    last-writer-wins race — and M6 (scan_state.run_with_lock_retry) turns
+    lock timeouts/deadlocks into a fresh retry instead of a lost update.
     """
-    locked_job = (
-        db.query(ScanJob)
-        .filter(ScanJob.id == int(scan_id))
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
-    if not locked_job:
-        return None
-    current = dict(locked_job.state_data or {})
-    current.update(dict(patch or {}))
-    locked_job.state_data = current
-    try:
-        flag_modified(locked_job, "state_data")
-    except Exception:
-        # Unit tests use SimpleNamespace fakes; real SQLAlchemy rows still get
-        # explicit dirty tracking above.
-        pass
-    db.flush()
-    return locked_job
+    from app.services.scan_state import patch_scan_state_with_retry
+
+    return patch_scan_state_with_retry(db, scan_id, patch)
 
 
 def _set_scan_postprocessor_status(
@@ -237,34 +221,17 @@ def _set_scan_postprocessor_status(
     item_id: int | None = None,
     error: str = "",
 ) -> ScanJob | None:
-    """Persist the completion barrier independently of volatile Redis keys."""
-    locked_job = (
-        db.query(ScanJob)
-        .filter(ScanJob.id == int(scan_id))
-        .populate_existing()
-        .with_for_update()
-        .first()
+    """Persist the completion barrier independently of volatile Redis keys.
+
+    M6: a entrada vive em scan_state_shards (uma linha por chave) — sem lock
+    da hot row scan_jobs a cada flip de status. Leitores frescos usam
+    scan_state.get_postprocessor_ledger (shard sobrepõe o legado do state_data).
+    """
+    from app.services.scan_state import put_postprocessor_status
+
+    return put_postprocessor_status(
+        db, scan_id, kind, target, status, item_id=item_id, error=error
     )
-    if not locked_job:
-        return None
-    state = dict(locked_job.state_data or {})
-    ledger = dict(state.get("postprocessor_ledger") or {})
-    key = f"{kind}:{target}"
-    previous = dict(ledger.get(key) or {})
-    ledger[key] = {
-        **previous,
-        "kind": str(kind),
-        "target": str(target),
-        "item_id": int(item_id) if item_id is not None else previous.get("item_id"),
-        "status": str(status),
-        "error": str(error or "")[:500] or None,
-        "updated_at": datetime.now().isoformat(),
-    }
-    state["postprocessor_ledger"] = ledger
-    locked_job.state_data = state
-    flag_modified(locked_job, "state_data")
-    db.flush()
-    return locked_job
 
 
 def _finish_scan_postprocessor_state(
@@ -283,38 +250,15 @@ def _finish_scan_postprocessor_state(
     Completion uses ``postprocessor_ledger`` as the durable source of truth.
     Writing ``postprocessor_done:*`` separately from the terminal ledger status
     creates a last-writer-wins window: logs can say the hook finished while the
-    UI/quality barrier still sees ``running``. Keep both fields in one JSONB
-    update under the scan row lock.
+    UI/quality barrier still sees ``running``. M6: both fields são shards
+    independentes em scan_state_shards, gravados na mesma transação do caller —
+    sem lock da hot row scan_jobs.
     """
-    locked_job = (
-        db.query(ScanJob)
-        .filter(ScanJob.id == int(scan_id))
-        .populate_existing()
-        .with_for_update()
-        .first()
+    from app.services.scan_state import put_postprocessor_status
+
+    return put_postprocessor_status(
+        db, scan_id, kind, target, status, item_id=item_id, error=error, done=done
     )
-    if not locked_job:
-        return None
-    state = dict(locked_job.state_data or {})
-    ledger = dict(state.get("postprocessor_ledger") or {})
-    key = f"{kind}:{target}"
-    previous = dict(ledger.get(key) or {})
-    ledger[key] = {
-        **previous,
-        "kind": str(kind),
-        "target": str(target),
-        "item_id": int(item_id) if item_id is not None else previous.get("item_id"),
-        "status": str(status),
-        "error": str(error or "")[:500] or None,
-        "updated_at": datetime.now().isoformat(),
-    }
-    state["postprocessor_ledger"] = ledger
-    if done:
-        state[f"postprocessor_done:{kind}:{target}"] = True
-    locked_job.state_data = state
-    flag_modified(locked_job, "state_data")
-    db.flush()
-    return locked_job
 
 
 def _postprocessor_outcome_from_result(result: dict[str, Any]) -> tuple[str, str]:
@@ -571,20 +515,16 @@ def _assign_scan_state(db: Session, job: ScanJob, state: dict[str, Any]) -> dict
 
 
 def _reconcile_postprocessor_ledger_from_logs(db: Session, scan_id: int) -> int:
-    """Self-heal postprocessor ledger from durable terminal ScanLog entries."""
+    """Self-heal postprocessor ledger from durable terminal ScanLog entries.
+
+    M6: lê via accessor (shard + legado) e grava cada entrada como shard —
+    sem lock da hot row scan_jobs durante a reconciliação.
+    """
     import re as _re
 
-    job = (
-        db.query(ScanJob)
-        .filter(ScanJob.id == int(scan_id))
-        .populate_existing()
-        .with_for_update()
-        .first()
-    )
-    if not job:
-        return 0
-    state = dict(job.state_data or {})
-    ledger = dict(state.get("postprocessor_ledger") or {})
+    from app.services.scan_state import get_postprocessor_ledger, put_postprocessor_status
+
+    ledger = get_postprocessor_ledger(db, scan_id)
     pattern = _re.compile(
         r"postprocessor_(finished|failed) kind=([^ ]+) item=([^ ]+) target=(.*?)(?: error=(.*))?$",
         _re.DOTALL,
@@ -615,23 +555,14 @@ def _reconcile_postprocessor_ledger_from_logs(db: Session, scan_id: int) -> int:
             continue
         if str(previous.get("status") or "") in _POSTPROCESSOR_TERMINAL_STATUSES and int(previous.get("item_id") or 0) > int(item_id):
             continue
-        previous.update({
-            "kind": kind,
-            "target": target,
-            "item_id": int(item_id),
-            "status": status,
-            "error": str(error or "")[:500] or None,
-            "updated_at": log.created_at.isoformat(),
-        })
-        ledger[key] = previous
-        if status == "completed":
-            state[f"postprocessor_done:{kind}:{target}"] = True
+        put_postprocessor_status(
+            db, scan_id, kind, target, status,
+            item_id=int(item_id), error=str(error or "")[:500], done=(status == "completed"),
+        )
+        ledger[key] = {**previous, "status": status, "item_id": int(item_id)}
         updates += 1
     if updates:
-        state["postprocessor_ledger"] = ledger
-        state["postprocessor_ledger_reconciled_at"] = datetime.now().isoformat()
-        job.state_data = state
-        flag_modified(job, "state_data")
+        _patch_scan_state(db, scan_id, {"postprocessor_ledger_reconciled_at": datetime.now().isoformat()})
         db.add(ScanLog(
             scan_job_id=int(scan_id),
             source="postprocessor",
@@ -929,8 +860,9 @@ def _schedule_scan_postprocessor(
     db: Session | None = None,
 ) -> bool:
     if db is not None:
-        current_job = db.query(ScanJob).filter(ScanJob.id == int(scan_id)).first()
-        current = dict((current_job.state_data or {}).get("postprocessor_ledger") or {}) if current_job else {}
+        from app.services.scan_state import get_postprocessor_ledger
+
+        current = get_postprocessor_ledger(db, scan_id)
         current_status = str((current.get(f"{kind}:{target}") or {}).get("status") or "")
         if current_status in {"completed", "skipped"}:
             return False
@@ -1147,6 +1079,107 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
             complete_processor_checkpoint(db, checkpoint_n, nosql_result)
             summary["nosql_probe"] = nosql_result
 
+    # Type juggling em campos de autenticação.
+    if item.phase_id in ("P10", "P14", "P16") and item.status == "completed":
+        state_tj = dict(job.state_data or {})
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_tj, checkpoint_tj, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="type-juggling-probe", processor_version="v1",
+        )
+        if run_tj and state_tj.get("discovered_parameterized_requests"):
+            from app.services.type_juggling_probe import run_type_juggling_for_scan
+
+            checkpoint_tj = _release_processor_transaction(checkpoint_tj)
+            tj_result = run_type_juggling_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_tj, tj_result)
+            summary["type_juggling_probe"] = tj_result
+
+    # Enumeração de usuários (login/registro/recuperação).
+    if item.phase_id in ("P07", "P14", "P16") and item.status == "completed":
+        state_ue = dict(job.state_data or {})
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_ue, checkpoint_ue, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="user-enum-probe", processor_version="v1",
+        )
+        if run_ue and state_ue.get("discovered_parameterized_requests"):
+            from app.services.user_enum_probe import run_user_enum_for_scan
+
+            checkpoint_ue = _release_processor_transaction(checkpoint_ue)
+            ue_result = run_user_enum_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_ue, ue_result)
+            summary["user_enum_probe"] = ue_result
+
+    # Prototype pollution em endpoints JSON.
+    if item.phase_id in ("P08", "P12") and item.status == "completed":
+        state_pp = dict(job.state_data or {})
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_pp, checkpoint_pp, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="prototype-pollution-probe", processor_version="v1",
+        )
+        if run_pp and (state_pp.get("discovered_endpoints") or state_pp.get("internal_discovered_endpoints")):
+            from app.services.prototype_pollution_probe import run_prototype_pollution_for_scan
+
+            checkpoint_pp = _release_processor_transaction(checkpoint_pp)
+            pp_result = run_prototype_pollution_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_pp, pp_result)
+            summary["prototype_pollution_probe"] = pp_result
+
+    # WebSocket (origem, CSWSH, auth de mensagens).
+    if item.phase_id in ("P08", "P16") and item.status == "completed":
+        state_ws = dict(job.state_data or {})
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_ws, checkpoint_ws, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="websocket-probe", processor_version="v1",
+        )
+        if run_ws and (state_ws.get("discovered_endpoints") or state_ws.get("internal_discovered_endpoints")):
+            from app.services.websocket_probe import run_websocket_for_scan
+
+            checkpoint_ws = _release_processor_transaction(checkpoint_ws)
+            ws_result = run_websocket_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_ws, ws_result)
+            summary["websocket_probe"] = ws_result
+
+    # HTTP request smuggling (CL.TE/TE.CL timing diferencial).
+    if item.phase_id in ("P05", "P12", "P16") and item.status == "completed":
+        state_sm = dict(job.state_data or {})
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_sm, checkpoint_sm, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="smuggling-probe", processor_version="v1",
+        )
+        if run_sm and state_sm.get("discovered_urls"):
+            from app.services.smuggling_probe import run_smuggling_for_scan
+
+            checkpoint_sm = _release_processor_transaction(checkpoint_sm)
+            sm_result = run_smuggling_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_sm, sm_result)
+            summary["smuggling_probe"] = sm_result
+
+    # Revalidação anti-FP: 200 de content discovery que é página de bloqueio de WAF.
+    if item.phase_id in ("P04", "P05") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_waf, checkpoint_waf, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="waf-block-revalidation", processor_version="v1",
+        )
+        if run_waf:
+            from app.services.waf_block_detector import revalidate_scan_content_discovery
+
+            checkpoint_waf = _release_processor_transaction(checkpoint_waf)
+            waf_result = revalidate_scan_content_discovery(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_waf, waf_result)
+            summary["waf_block_revalidation"] = waf_result
+
     # BOLA/BFLA autenticado: somente G1/internal.
     if item.phase_id in ("P16", "P19", "P09") and item.status == "completed":
         state_b = dict(job.state_data or {})
@@ -1210,7 +1243,9 @@ def _reconcile_orphaned_postprocessors(
     scan_id: int,
     state: dict[str, Any],
 ) -> tuple[dict[str, Any], int]:
-    ledger = dict((state or {}).get("postprocessor_ledger") or {})
+    from app.services.scan_state import get_postprocessor_ledger, put_postprocessor_status
+
+    ledger = get_postprocessor_ledger(db, scan_id, state)
     item_ids = sorted({
         int(row.get("item_id") or 0)
         for row in ledger.values()
@@ -1237,6 +1272,7 @@ def _reconcile_orphaned_postprocessors(
         return state, 0
     updates = 0
     now_iso = datetime.now().isoformat()
+    done_mirror: dict[str, Any] = {}
     for key, entry in list(ledger.items()):
         row = dict(entry or {})
         if str(row.get("status") or "") not in {"pending", "running"}:
@@ -1244,31 +1280,49 @@ def _reconcile_orphaned_postprocessors(
         item_id = int(row.get("item_id") or 0)
         if item_id not in terminal_items:
             continue
+        kind, _, target = str(key).partition(":")
+        put_postprocessor_status(
+            db, scan_id, kind, target, "skipped",
+            item_id=item_id, error="source_item_terminal_without_postprocessor", done=True,
+        )
         row["status"] = "skipped"
         row["error"] = "source_item_terminal_without_postprocessor"
         row["updated_at"] = now_iso
         ledger[key] = row
+        done_mirror[f"postprocessor_done:{key}"] = True
         state[f"postprocessor_done:{key}"] = True
         updates += 1
     if updates:
         state["postprocessor_ledger"] = ledger
         state["postprocessor_ledger_reconciled_at"] = now_iso
-        job = db.query(ScanJob).filter(ScanJob.id == int(scan_id)).first()
-        if job:
-            job.state_data = state
-            flag_modified(job, "state_data")
-            db.add(ScanLog(
-                scan_job_id=int(scan_id),
-                source="postprocessor",
-                level="WARNING",
-                message=f"postprocessor_orphaned_ledger_reconciled updates={updates} source=terminal_work_items",
-            ))
-            db.flush()
+        # Espelho legado no state_data via patch sob lock com retry (M6) — os
+        # shards já são a fonte autoritativa; o espelho serve leitores antigos.
+        _patch_scan_state(db, scan_id, {
+            "postprocessor_ledger": ledger,
+            "postprocessor_ledger_reconciled_at": now_iso,
+            **done_mirror,
+        })
+        db.add(ScanLog(
+            scan_job_id=int(scan_id),
+            source="postprocessor",
+            level="WARNING",
+            message=f"postprocessor_orphaned_ledger_reconciled updates={updates} source=terminal_work_items",
+        ))
+        db.flush()
     return state, updates
 
 
-def _scan_postprocessors_pending(scan_id: int, state: dict[str, Any] | None = None) -> bool:
-    ledger = dict((state or {}).get("postprocessor_ledger") or {})
+def _scan_postprocessors_pending(
+    scan_id: int, state: dict[str, Any] | None = None, db: Session | None = None
+) -> bool:
+    if db is not None:
+        # M6: o ledger fresco vive em shards; o state_data é apenas o espelho
+        # legado (scans antigos). O shard sobrepõe o legado.
+        from app.services.scan_state import get_postprocessor_ledger
+
+        ledger = get_postprocessor_ledger(db, scan_id, state)
+    else:
+        ledger = dict((state or {}).get("postprocessor_ledger") or {})
     now = datetime.now()
     saw_durable_ledger = bool(ledger)
     for entry in ledger.values():
@@ -5531,7 +5585,7 @@ def dispatch_scan_work_items(
                     db.refresh(job)
             except Exception:
                 pass
-            if _scan_postprocessors_pending(scan_id, dict(job.state_data or {})):
+            if _scan_postprocessors_pending(scan_id, dict(job.state_data or {}), db=db):
                 # Optional analyzers can persist findings, hypotheses and even
                 # new work after the executable queue drains. Their durable
                 # ledger is therefore part of the same completion barrier.
@@ -8374,6 +8428,29 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                         else:
                             _poc_decision = classify_poc_work_item(item)
                         _poc_result = str(_poc_decision.get("result") or "candidate")
+
+                        # ── Feedback loop do Motor de Oportunidade: o outcome
+                        # de cada follow-up calibra a regra que o gerou (M1↔
+                        # aprendizado). Regras que nunca confirmam são revistas.
+                        _opp_meta = dict(_meta.get("opportunity") or {})
+                        if _opp_meta.get("rule_id"):
+                            try:
+                                from app.services.pentest_outcome_learning import record_outcome as _record_opp
+
+                                _record_opp(
+                                    db, job,
+                                    dimension="opportunity_rule",
+                                    metric_key=str(_opp_meta["rule_id"]),
+                                    outcome=_poc_result,
+                                    metadata={
+                                        "finding_id": _orig_finding_id,
+                                        "item_id": item.id,
+                                        "tool": item.tool_name,
+                                        "reason": str(_poc_decision.get("reason") or "")[:200],
+                                    },
+                                )
+                            except Exception:
+                                pass
                         _orig_details = dict(_orig.details or {})
                         _orig_details["poc_outcome"] = {
                             **_poc_decision,

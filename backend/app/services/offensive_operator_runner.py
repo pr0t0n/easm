@@ -3892,9 +3892,9 @@ def run_offensive_operator_scan(
                     from urllib.parse import urlparse as _up, parse_qs as _pqs
                     _all_param_urls = list(dict(job.state_data or {}).get("discovered_parameterized_urls") or [])
                     if phase_id == "P10":
-                        _primary_tool, _primary_profile, _primary_skill = "sqlmap", "sqlmap_basic", "skill.vuln.sql_injection"
+                        _primary_tool, _primary_profile, _primary_skill = "sqlmap", "sqlmap_basic", "skill.family.sqli"
                     else:
-                        _primary_tool, _primary_profile, _primary_skill = "dalfox", "dalfox_xss", "skill.vuln.xss"
+                        _primary_tool, _primary_profile, _primary_skill = "dalfox", "dalfox_xss", "skill.family.xss"
                     # Dedupe by injection point = path + sorted param NAMES (ignore values).
                     # Comments.aspx?id=2 and Comments.aspx?id=1337 are the SAME injection
                     # point — test it once, not 8 times. Prefer clean (non-payload) values.
@@ -3970,7 +3970,7 @@ def run_offensive_operator_scan(
                             _body_by_point[_point] = _req
 
                     _body_reqs = list(_body_by_point.values())[:5]
-                    _body_skill = "skill.vuln.sql_injection" if phase_id == "P10" else "skill.stored_xss_testing"
+                    _body_skill = "skill.family.sqli" if phase_id == "P10" else "skill.family.xss"
                     _body_count = 0
                     from app.services.request_execution_contract import adapt_execution_to_request_contract
 

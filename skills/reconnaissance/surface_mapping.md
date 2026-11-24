@@ -1,5 +1,7 @@
 ---
 skill_id: "skill.recon.surface_mapping"
+superseded_by: skill.family.recon
+family_id: recon
 name: "Complete Surface Mapping & Environment Analysis"
 version: "1.0.0"
 status: "approved"

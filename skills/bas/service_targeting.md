@@ -1,5 +1,7 @@
 ---
 skill_id: skill.bas.service_targeting
+superseded_by: skill.family.bas
+family_id: bas
 name: BAS Service Targeting
 version: 1.0.0
 category: bas

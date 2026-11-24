@@ -29,7 +29,7 @@ from app.models.models import (
     OffensiveService, OffensiveEndpoint, OffensiveParameter, OffensiveJsAsset, OffensiveApiSpec,
     OffensiveHypothesis, ValidationRun, CoverageItem, RetestRun, PentestOutcomeMetric,
     JevDecision, ScanValidationMetrics,
-    EndpointObservation, ProcessorCheckpoint, ScanExecutionContext,
+    EndpointObservation, ProcessorCheckpoint, ScanExecutionContext, ScanStateShard,
     FindingAdjudication, ValidationWire, FindingIntelligenceSnapshot, BasJob, ObservedRequest,
 )
 from app.schemas.scan import LogResponse, ReportResponse, ScanCreate, ScanResponse, ScanStatusResponse, AutonomyResponse
@@ -3469,6 +3469,8 @@ def delete_scan(scan_id: int, db: Session = Depends(get_db), current_user: User 
     db.query(EndpointObservation).filter(EndpointObservation.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(ScanExecutionContext).filter(ScanExecutionContext.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(ProcessorCheckpoint).filter(ProcessorCheckpoint.scan_job_id == scan_id).delete(synchronize_session=False)
+    # scan_state_shards (M6): FK NO ACTION para scan_jobs — mesmo tratamento.
+    db.query(ScanStateShard).filter(ScanStateShard.scan_job_id == scan_id).delete(synchronize_session=False)
     # Same gap as above, for two more tables added after this endpoint was
     # written: bas_jobs (NO ACTION on scan_job_id) and observed_requests
     # (NO ACTION on both scan_job_id and endpoint_id — must go before
@@ -3656,6 +3658,11 @@ def reset_operational_scans(db: Session = Depends(get_db), current_user: User = 
             deleted_processor_checkpoints = (
                 db.query(ProcessorCheckpoint)
                 .filter(ProcessorCheckpoint.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_scan_state_shards = (
+                db.query(ScanStateShard)
+                .filter(ScanStateShard.scan_job_id.in_(resettable_scan_ids))
                 .delete(synchronize_session=False)
             )
             deleted_offensive_inventory += (

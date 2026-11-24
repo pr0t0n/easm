@@ -359,12 +359,31 @@ def default_phase_contracts(skills_root: Path | str | None = None) -> dict[str, 
     contracts: dict[str, dict[str, Any]] = {}
     for phase_id, name, description, skills, fb_required, fb_optional in rows:
         required_tools, optional_tools = _resolve_phase_tools(skills, skill_map, fb_required, fb_optional)
+        # As skills da fase derivam do registro canônico de famílias
+        # (test_families.py): primary_phases → required_skills
+        # (skill.family.<id>), demais fases da família → optional_skills.
+        # A tupla legada `skills` fica como fallback de boot (registry
+        # indisponível) — nunca como fonte concorrente.
+        phase_required_skills = list(skills)
+        phase_optional_skills: list[str] = []
+        try:
+            from app.services.test_families import (
+                primary_skill_ids_for_phase,
+                secondary_skill_ids_for_phase,
+            )
+
+            primary = primary_skill_ids_for_phase(phase_id)
+            if primary:
+                phase_required_skills = primary
+                phase_optional_skills = secondary_skill_ids_for_phase(phase_id)
+        except Exception:
+            pass
         contracts[phase_id] = {
             "phase_id": phase_id,
             "name": name,
             "description": description,
-            "required_skills": skills,
-            "optional_skills": [],
+            "required_skills": phase_required_skills,
+            "optional_skills": phase_optional_skills,
             "required_tools": required_tools,
             "optional_tools": optional_tools,
             "minimum_evidence": ["tool_output", "raw_tool_output", "parsed_result"],
@@ -389,20 +408,118 @@ PHASE_ORDER = list(PHASE_CONTRACTS)
 
 
 # Liga uma tool REQUIRED da fase a skills ESPECÍFICAS — evita FALSA cobertura.
-# Ex.: bl-test cobre business logic / BOLA / mass-assignment, mas NÃO prova CSRF
-# nem IDOR genérico. Uma tool sem binding aqui é phase-global (entra em toda skill).
+# Ex.: bl-test cobre business logic / BOLA / IDOR cross-identity, mas NÃO prova
+# CSRF nem open redirect. Uma tool sem binding aqui é phase-global (entra em
+# toda skill). IDs no esquema canônico skill.family.* (test_families.py).
 PHASE_TOOL_BINDINGS: dict[str, dict[str, list[str]]] = {
     "P12": {
-        "dalfox": ["skill.vuln.xss"],
-        "curl": ["skill.stored_xss_testing"],
-        "nuclei-xss": ["skill.vuln.xss"],
+        "dalfox": ["skill.family.xss"],
+        "curl": ["skill.family.xss"],
+        "nuclei-xss": ["skill.family.xss"],
+        "xss-verification-probe": ["skill.family.xss"],
+        "prototype_pollution_probe": ["skill.family.prototype_pollution"],
+        "cache_deception_validator": ["skill.family.web_cache"],
+        "smuggling_probe": ["skill.family.http_request_smuggling"],
     },
     "P13": {
+        # bl-test prova a tríade cross-identity (business logic, BOLA e IDOR por
+        # objeto) — CSRF/open-redirect/prompt-injection têm validadores próprios.
         "bl-test": [
-            "skill.vuln.business_logic",
-            "skill.vuln.bola_bfla",
-            "skill.vuln.api_security",
+            "skill.family.business_logic",
+            "skill.family.bola_bfla",
+            "skill.family.idor",
         ],
+        "nuclei-csrf": ["skill.family.csrf"],
+        "nuclei-idor": ["skill.family.idor"],
+        "nuclei-redirect": ["skill.family.open_redirect"],
+        "prompt-injection-probe": ["skill.family.prompt_injection"],
+        "business_logic_probe": ["skill.family.business_logic"],
+    },
+    "P14": {
+        "jwt_tool": ["skill.family.jwt_oauth", "skill.family.weak_encoding"],
+        "nuclei-jwt": ["skill.family.jwt_oauth"],
+        "nuclei-auth-bypass": ["skill.family.auth_bypass"],
+        "nuclei-auth": ["skill.family.auth_bypass"],
+        "weak_secret_probe": ["skill.family.auth_bypass", "skill.family.weak_encoding"],
+        "user_enum_probe": ["skill.family.user_enum"],
+        "type_juggling_probe": ["skill.family.type_juggling"],
+    },
+    "P16": {
+        "api-skill-top20": [
+            "skill.family.graphql_api",
+            "skill.family.mass_assignment",
+            "skill.family.excessive_data_exposure",
+            "skill.family.bola_bfla",
+        ],
+        "api_probe": ["skill.family.excessive_data_exposure", "skill.family.mass_assignment"],
+        "bola_probe": ["skill.family.bola_bfla"],
+        "websocket_probe": ["skill.family.websocket"],
+        "nuclei-graphql": ["skill.family.graphql_api"],
+        "nuclei-swagger": ["skill.family.graphql_api"],
+    },
+    "P10": {
+        "nuclei-sqli": ["skill.family.sqli"],
+        "sqlmap": ["skill.family.sqli"],
+        "nosql_probe": ["skill.family.nosql_injection"],
+        "nuclei-xxe": ["skill.family.xxe"],
+        "nuclei-crlf": ["skill.family.header_injection"],
+        "type_juggling_probe": ["skill.family.type_juggling"],
+    },
+    "P11": {
+        "nuclei-ssrf": ["skill.family.ssrf"],
+        "interactsh-client": ["skill.family.ssrf"],
+    },
+    "P15": {
+        "nuclei-lfi": ["skill.family.lfri", "skill.family.path_traversal"],
+        "nuclei-file-upload": ["skill.family.file_upload"],
+        "nuclei-exposure": ["skill.family.info_exposure", "skill.family.secrets"],
+        "ffuf-files": ["skill.family.path_traversal", "skill.family.file_upload"],
+    },
+    "P17": {
+        "nuclei-rce": ["skill.family.rce"],
+        "nuclei-ssti": ["skill.family.rce"],
+        "nuclei-deserialization": ["skill.family.deserialization"],
+        "nuclei-sqli": ["skill.family.sqli"],
+        "sqlmap": ["skill.family.sqli"],
+    },
+    "P18": {
+        "gitleaks": ["skill.family.secrets"],
+        "trufflehog": ["skill.family.secrets"],
+        "nuclei-cloud": ["skill.family.cloud_exposure"],
+        "nuclei-exposure": ["skill.family.secrets", "skill.family.info_exposure"],
+    },
+    "P19": {
+        "nuclei-csrf": ["skill.family.csrf"],
+        "nuclei-cors": ["skill.family.cors"],
+        "nuclei-idor": ["skill.family.idor", "skill.family.broken_access_control"],
+        "nuclei-race": ["skill.family.race_condition"],
+        "bl-test": ["skill.family.broken_access_control", "skill.family.idor"],
+        "post-exploitation-boundary-review": ["skill.family.broken_access_control"],
+    },
+    "P05": {
+        "curl-headers": ["skill.family.security_headers", "skill.family.tls_certificate"],
+        "nuclei-headers": ["skill.family.security_headers"],
+        "sslscan": ["skill.family.tls_certificate"],
+        "testssl": ["skill.family.tls_certificate"],
+        "nuclei-clickjacking": ["skill.family.clickjacking"],
+    },
+    "P09": {
+        "nuclei-cves": ["skill.family.vulnerable_dependency"],
+        "nuclei": ["skill.family.vulnerable_dependency"],
+        "retire-js": ["skill.family.vulnerable_dependency"],
+    },
+    "P01": {
+        "subjack": ["skill.family.subdomain_takeover"],
+        "nuclei-takeover": ["skill.family.subdomain_takeover"],
+    },
+    "P04": {
+        "ffuf": ["skill.family.fuzzing"],
+        "feroxbuster": ["skill.family.fuzzing"],
+        "dirsearch": ["skill.family.fuzzing"],
+        "wfuzz": ["skill.family.fuzzing"],
+        "arjun": ["skill.family.fuzzing"],
+        "ffuf-params": ["skill.family.fuzzing"],
+        "paramspider": ["skill.family.fuzzing"],
     },
 }
 
@@ -1546,12 +1663,32 @@ class PhaseValidator:
             "updated_attack_paths": offensive_state.get("attack_paths", []),
         }
 
+    @staticmethod
+    def _canon_skill_id(skill_id: Any) -> str:
+        try:
+            from app.services.test_families import family_for_skill_id
+
+            family_id = str(family_for_skill_id(str(skill_id or "")) or "")
+            return f"skill.family.{family_id}" if family_id else str(skill_id or "")
+        except Exception:
+            return str(skill_id or "")
+
     @classmethod
     def _skill_coverage_decision(cls, phase_contract: dict[str, Any], skill_coverage: dict[str, Any] | None) -> dict[str, Any] | None:
         required_skills = phase_contract.get("required_skills") or []
         if not skill_coverage or not required_skills:
             return None
-        cov = {s: (skill_coverage.get(s) or {}).get("status") for s in required_skills}
+        # Cobertura pode vir com ids legados (skill.vuln.*) — normaliza para a
+        # família canônica, preferindo o melhor status quando vários ids
+        # convergem para a mesma família.
+        rank = {"completed": 3, "partial": 2, "blocked": 1}
+        cov_norm: dict[str, dict[str, Any]] = {}
+        for key, value in skill_coverage.items():
+            canon = cls._canon_skill_id(key)
+            existing = cov_norm.get(canon)
+            if existing is None or rank.get(str((value or {}).get("status") or ""), 0) > rank.get(str(existing.get("status") or ""), 0):
+                cov_norm[canon] = dict(value or {})
+        cov = {s: (cov_norm.get(cls._canon_skill_id(s)) or {}).get("status") for s in required_skills}
         blocked = [s for s, st in cov.items() if st in (None, "blocked")]
         partial = [s for s, st in cov.items() if st == "partial"]
         completed = [s for s, st in cov.items() if st == "completed"]
@@ -1573,10 +1710,12 @@ class PhaseValidator:
     ) -> dict[str, Any] | None:
         if phase_contract.get("phase_id") != "P12":
             return None
-        planned = set(phase_contract.get("required_skills") or [])
-        planned.update(str(s) for s in (skill_coverage or {}).keys())
-        planned.update(str(s) for s in skill_plan.get("selected_skills") or [])
-        if "skill.stored_xss_testing" not in planned:
+        planned = {cls._canon_skill_id(s) for s in phase_contract.get("required_skills") or []}
+        planned.update(cls._canon_skill_id(s) for s in (skill_coverage or {}).keys())
+        planned.update(cls._canon_skill_id(s) for s in skill_plan.get("selected_skills") or [])
+        # Stored XSS é uma técnica da família xss — o gate de fluxo de mutação
+        # dispara quando a família (ou o id legado) está planejada.
+        if "skill.family.xss" not in planned:
             return None
 
         state = dict(offensive_state or {})
@@ -2059,6 +2198,10 @@ class OffensiveSkillRuntime:
             _sid = ev.get("skill_id")
             if _sid in skill_coverage:
                 skill_coverage[_sid]["evidence_ids"].append(ev["evidence_id"])
+                continue
+            _canon_sid = PhaseValidator._canon_skill_id(_sid)
+            if _canon_sid in skill_coverage:
+                skill_coverage[_canon_sid]["evidence_ids"].append(ev["evidence_id"])
         generated_hypotheses = self.hypotheses.update_from_evidence(phase_id, evidence, state)
         attack_paths = self.attack_paths.correlate(evidence, generated_hypotheses)
         state["current_phase"] = phase_id

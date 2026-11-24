@@ -28,6 +28,36 @@ FAMILY_STAGE: dict[str, tuple[int, str, str]] = {
     "data_exposure": (60, "impact", "Sensitive data access"),
 }
 VERIFIED_STATUSES = {"confirmed", "validated", "proven", "success"}
+
+# ── M8: arestas tipadas do grafo ─────────────────────────────────────────────
+# Cada par de passos consecutivos vira uma aresta com relação explícita —
+# o grafo deixa de ser uma lista ordenada e passa a dizer COMO um passo
+# alimenta o próximo (enables/escalates_to/pivots_to/leads_to/achieves_impact).
+def _edge_relation(from_stage: str, to_stage: str) -> str:
+    if from_stage == to_stage:
+        return "corroborates"
+    if to_stage == "impact":
+        return "achieves_impact"
+    if to_stage == "execution":
+        return "leads_to"
+    if to_stage == "privilege_escalation":
+        return "escalates_to"
+    if to_stage == "lateral_movement":
+        return "pivots_to"
+    return "enables"
+
+
+def _typed_edges(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    edges: list[dict[str, Any]] = []
+    for previous, current in zip(steps, steps[1:]):
+        edges.append({
+            "from_signal": previous["signal_id"],
+            "to_signal": current["signal_id"],
+            "from_stage": previous["stage"],
+            "to_stage": current["stage"],
+            "relation": _edge_relation(previous["stage"], current["stage"]),
+        })
+    return edges
 COMMON_SECOND_LEVEL_SUFFIXES = {
     "co.uk", "org.uk", "gov.uk", "ac.uk",
     "com.br", "net.br", "org.br", "gov.br",
@@ -40,9 +70,20 @@ def correlate_attack_signals(
     objectives: list[dict[str, Any]] | None = None,
     *,
     max_paths: int = 20,
+    enforce_evidence_integrity: bool = False,
 ) -> list[dict[str, Any]]:
     normalized = [_normalize_signal(signal) for signal in signals]
     normalized = [signal for signal in normalized if signal.get("family") in FAMILY_STAGE]
+    if enforce_evidence_integrity:
+        # M8 — integridade referencial na escrita: um passo "confirmed" SEM
+        # evidência referenciada não pode sustentar o grafo (finding sem
+        # evidência é recusado como elo verificado). O passo permanece no
+        # caminho como candidate, marcado, para que a cadeia mostre onde a
+        # prova precisa ser recolhida.
+        for row in normalized:
+            if row["verified"] and not row["evidence_ids"]:
+                row["verified"] = False
+                row["integrity_demoted"] = True
     by_affinity: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for signal in normalized:
         by_affinity[_affinity(signal.get("target", ""))].append(signal)
@@ -87,6 +128,7 @@ def correlate_attack_signals(
                 "blocked": row["blocked"],
                 "confidence": row["confidence"],
                 "evidence_ids": row["evidence_ids"],
+                **({"integrity_demoted": True} if row.get("integrity_demoted") else {}),
             }
             for index, row in enumerate(linked[:12], start=1)
         ]
@@ -123,6 +165,8 @@ def correlate_attack_signals(
             "confidence": confidence,
             "stages": sorted(stages, key=lambda stage: min(value[0] for value in FAMILY_STAGE.values() if value[1] == stage)),
             "steps": steps,
+            "edges": _typed_edges(steps),
+            "integrity_demoted_steps": [s["signal_id"] for s in steps if s.get("integrity_demoted")],
             "step_count": len(steps),
             "evidence_complete": evidence_complete,
             "next_actions": _next_actions(linked, reached),

@@ -146,6 +146,38 @@ _DEFAULT = {
 }
 
 
+# ── Merge do registro canônico de famílias (test_families.py) ───────────────
+# Toda família canônica TEM critério de verificação: as entradas acima (mais
+# detalhadas) prevalecem; famílias sem entrada própria recebem a do registro.
+# Aliases legados (lfi→lfri, tls_ssl→tls_certificate) resolvem para a família.
+def _merge_canonical_family_verification() -> None:
+    try:
+        from app.services.test_families import TEST_FAMILIES
+    except Exception:
+        return
+    for fam in TEST_FAMILIES:
+        verification = dict(fam.get("verification") or {})
+        if not verification:
+            continue
+        VERIFICATION.setdefault(fam["id"], verification)
+        for legacy in fam.get("legacy_family_ids") or []:
+            VERIFICATION.setdefault(str(legacy), VERIFICATION[fam["id"]])
+
+
+_merge_canonical_family_verification()
+
+
 def verification_for(family_id: str | None) -> dict:
     """Critério de verificação de uma família (sempre retorna algo)."""
-    return VERIFICATION.get(str(family_id or ""), _DEFAULT)
+    key = str(family_id or "")
+    if key in VERIFICATION:
+        return VERIFICATION[key]
+    try:
+        from app.services.test_families import canonical_family_id
+
+        canonical = canonical_family_id(key)
+        if canonical in VERIFICATION:
+            return VERIFICATION[canonical]
+    except Exception:
+        pass
+    return _DEFAULT

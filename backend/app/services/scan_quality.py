@@ -42,6 +42,24 @@ from app.services.skill_activity_materializer import summarize_skill_activity_ex
 from app.services.surface_evidence_depth import build_surface_evidence_snapshot
 
 
+def _canonical_skill_id(skill_id: Any) -> str:
+    """Normaliza qualquer skill_id (legado, api, catálogo) para skill.family.<id>.
+
+    Ids desconhecidos são preservados como vieram — nunca ganham crédito
+    por colisão com uma família.
+    """
+    sid = str(skill_id or "").strip()
+    if not sid:
+        return ""
+    try:
+        from app.services.test_families import family_for_skill_id
+
+        family_id = str(family_for_skill_id(sid) or "")
+    except Exception:
+        family_id = ""
+    return f"skill.family.{family_id}" if family_id else sid
+
+
 VERIFIED_STATUSES = {"confirmed", "proven", "validated", "verified", "true_positive"}
 CANDIDATE_STATUSES = {"candidate", "needs_review", "hypothesis"}
 P21_EVIDENCE_STATUSES = {"confirmed", "validated", "success", "proven"}
@@ -420,13 +438,85 @@ def _auth_classification_bucket(endpoint: OffensiveEndpoint) -> str:
     return "unknown"
 
 
+def _skill_processor_attribution(db: Session, job: ScanJob) -> tuple[set[str], set[str]]:
+    """Creditam famílias pelos pós-processadores executados no scan.
+
+    Probes como nosql-probe/websocket-probe rodam fora da fila de work items
+    (processor_checkpoints) e antes não apareciam em executed_skills — o gate
+    acusava família missing com o probe executado (scan #17). completed/done
+    conta como executado; demais status (pending/blocked) só como atribuído.
+    """
+    from app.models.models import ProcessorCheckpoint
+    from app.services.test_families import families_for_processor
+
+    attributed: set[str] = set()
+    executed: set[str] = set()
+    try:
+        rows = (
+            db.query(ProcessorCheckpoint.processor_name, ProcessorCheckpoint.status)
+            .filter(ProcessorCheckpoint.scan_job_id == job.id)
+            .all()
+        )
+    except Exception:
+        return attributed, executed
+    for name, status in rows:
+        fams = families_for_processor(name)
+        if not fams:
+            continue
+        for fam in fams:
+            skill = _canonical_skill_id(f"skill.family.{fam}")
+            attributed.add(skill)
+            if str(status or "").lower() in {"completed", "done"}:
+                executed.add(skill)
+    return attributed, executed
+
+
+def _processor_block_details(db: Session, job: ScanJob) -> list[dict[str, Any]]:
+    """Checkpoints de processador bloqueados com razão/ação explícita (M5).
+
+    Alimenta o test_depth para que BOLA/BFLA/IDOR & cia. saiam do limbo
+    "pending" e apareçam como bloqueio com ação para o operador.
+    """
+    from app.models.models import ProcessorCheckpoint
+    from app.services.test_families import family_for_processor
+
+    out: list[dict[str, Any]] = []
+    try:
+        rows = (
+            db.query(ProcessorCheckpoint)
+            .filter(
+                ProcessorCheckpoint.scan_job_id == job.id,
+                ProcessorCheckpoint.status.like("blocked%"),
+            )
+            .order_by(ProcessorCheckpoint.id.asc())
+            .limit(200)
+            .all()
+        )
+    except Exception:
+        return out
+    for row in rows:
+        meta = dict(row.checkpoint_metadata or {})
+        out.append({
+            "processor": str(row.processor_name or ""),
+            "family": family_for_processor(row.processor_name) or None,
+            "status": str(row.status or ""),
+            "reason": str(meta.get("blocked_reason") or row.status or ""),
+            "operator_action": str(meta.get("operator_action") or ""),
+        })
+    return out
+
+
 def _skill_runtime_attribution(job: ScanJob) -> tuple[set[str], set[str]]:
     state = dict(job.state_data or {})
     attributed: set[str] = set()
     executed: set[str] = set()
 
     def _mark_phase(phase_id: str, status: str) -> None:
-        skills = {str(s) for s in list((PHASE_CONTRACTS.get(phase_id) or {}).get("required_skills") or []) if str(s or "")}
+        skills = {
+            _canonical_skill_id(s)
+            for s in list((PHASE_CONTRACTS.get(phase_id) or {}).get("required_skills") or [])
+            if str(s or "")
+        }
         if not skills:
             return
         attributed.update(skills)
@@ -1221,7 +1311,7 @@ def build_scan_quality(db: Session, job: ScanJob) -> dict[str, Any]:
         and int(dict(row.get("work_queue") or {}).get("blocked") or 0) == 0
     }
     expected_skills = {
-        str(skill_id)
+        _canonical_skill_id(skill_id)
         for phase_id in expected_phase_ids
         for skill_id in list((PHASE_CONTRACTS.get(phase_id) or {}).get("required_skills") or [])
         if str(skill_id or "") and phase_id not in non_applicable_phase_ids
@@ -1230,21 +1320,28 @@ def build_scan_quality(db: Session, job: ScanJob) -> dict[str, Any]:
     attributed_skills: set[str] = set()
     for work_item in work_items:
         metadata = dict(work_item.item_metadata or {})
-        skill_ids = [str(value) for value in list(metadata.get("skill_ids") or []) if str(value or "")]
+        skill_ids = [
+            _canonical_skill_id(value)
+            for value in list(metadata.get("skill_ids") or [])
+            if str(value or "")
+        ]
         if metadata.get("skill_id"):
-            skill_ids.append(str(metadata["skill_id"]))
+            skill_ids.append(_canonical_skill_id(metadata["skill_id"]))
         attributed_skills.update(skill_ids)
         if str(work_item.status or "").lower() in {"completed", "done"}:
             executed_skills.update(skill_ids)
     runtime_attributed, runtime_executed = _skill_runtime_attribution(job)
     attributed_skills.update(runtime_attributed)
     executed_skills.update(runtime_executed)
+    processor_attributed, processor_executed = _skill_processor_attribution(db, job)
+    attributed_skills.update(processor_attributed)
+    executed_skills.update(processor_executed)
     if any(v.finding_id is not None for v in all_validations) or any(str(a.phase_id or "").upper() == "P21" for a in artifacts):
-        attributed_skills.add("skill.reporting.evidence_quality")
-        executed_skills.add("skill.reporting.evidence_quality")
+        attributed_skills.add(_canonical_skill_id("skill.reporting.evidence_quality"))
+        executed_skills.add(_canonical_skill_id("skill.reporting.evidence_quality"))
     externally_blocked_skills: set[str] = set()
     if auth_required and len(valid_sessions) < 2:
-        externally_blocked_skills.add("skill.vuln.auth_bypass")
+        externally_blocked_skills.add(_canonical_skill_id("skill.vuln.auth_bypass"))
     effective_expected_skills = expected_skills - externally_blocked_skills
     skill_objective_ratio = _ratio(
         len(effective_expected_skills & executed_skills),
@@ -1596,6 +1693,7 @@ def build_scan_quality(db: Session, job: ScanJob) -> dict[str, Any]:
             "skill_objectives_executed": len(expected_skills & executed_skills),
             "skill_objectives_missing": missing_skill_objectives,
             "skill_objectives_external_blocked": sorted(externally_blocked_skills),
+            "processor_blocked": _processor_block_details(db, job),
             "depth_requirements_enforced": bool(depth_requirements.get("enforced")),
             "depth_requirements_met": int(depth_requirements.get("met") or 0),
             "depth_requirements_unmet": int(depth_requirements.get("unmet") or 0),
@@ -2445,6 +2543,74 @@ def run_scan_quality_gate(db: Session, job: ScanJob) -> dict[str, Any]:
         ))
     validation_changes = _apply_promotion_gate(db, job)
     validation_changes["p21_audits_recorded"] = _record_p21_evidence_audits(db, job)
+    try:
+        from app.services.execution_context_service import (
+            resolve_stale_pending_processor_checkpoints,
+        )
+
+        resolved_processors = resolve_stale_pending_processor_checkpoints(db, job)
+        if resolved_processors:
+            validation_changes["processor_checkpoints_blocked"] = resolved_processors
+            db.add(ScanLog(
+                scan_job_id=job_id,
+                source="quality-gate",
+                level="INFO",
+                message=(
+                    "processadores com pré-condição não satisfeita marcados como blocked "
+                    f"(ação explícita registrada): {resolved_processors}"
+                )[:2000],
+            ))
+    except Exception as exc:  # noqa: BLE001
+        db.add(ScanLog(
+            scan_job_id=job_id,
+            source="quality-gate",
+            level="WARNING",
+            message=f"processor_checkpoint_resolution_failed error={exc!s}"[:2000],
+        ))
+    try:
+        from app.services.opportunity_drafter import (
+            draft_validation_for_candidates,
+            measure_drafter_concordance,
+        )
+
+        draft_summary = draft_validation_for_candidates(db, job)
+        draft_summary["concordance"] = measure_drafter_concordance(db, job)
+        if draft_summary.get("drafted"):
+            db.add(ScanLog(
+                scan_job_id=job_id,
+                source="quality-gate",
+                level="INFO",
+                message=(
+                    "opportunity_drafter (shadow): "
+                    f"drafted={draft_summary.get('drafted')} "
+                    f"concordance={draft_summary['concordance'].get('concordance')}"
+                )[:2000],
+            ))
+        validation_changes["opportunity_drafter_shadow"] = draft_summary
+        # Ativação calibrada (M7): só emite work items quando a concordância
+        # shadow ≥ 0.85 com ≥ 20 amostras. Abaixo do gate é no-op auditável.
+        from app.services.opportunity_drafter import seed_drafted_work_items
+
+        activation = seed_drafted_work_items(db, job)
+        validation_changes["opportunity_drafter_activation"] = activation
+        if int(activation.get("seeded") or 0) > 0:
+            actions.append({"type": "activate_drafted_validations", "seeded": int(activation["seeded"])})
+            db.add(ScanLog(
+                scan_job_id=job_id,
+                source="quality-gate",
+                level="INFO",
+                message=(
+                    "opportunity_drafter ATIVO (calibração atingida): "
+                    f"seeded={activation['seeded']} concordance={activation.get('concordance')}"
+                )[:2000],
+            ))
+    except Exception as exc:  # noqa: BLE001 — shadow nunca bloqueia o gate
+        db.add(ScanLog(
+            scan_job_id=job_id,
+            source="quality-gate",
+            level="WARNING",
+            message=f"opportunity_drafter_failed error={exc!s}"[:2000],
+        ))
     try:
         from app.services.skill_activity_materializer import (
             materialize_existing_skill_activity_plans,

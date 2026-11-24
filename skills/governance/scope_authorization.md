@@ -1,5 +1,7 @@
 ---
 skill_id: "skill.scope_authorization"
+superseded_by: skill.family.governance
+family_id: governance
 name: "Scope Authorization"
 version: "1.0.0"
 status: "approved"

@@ -1,5 +1,7 @@
 ---
 skill_id: skill.discovery.parameter_discovery
+superseded_by: skill.family.recon
+family_id: recon
 name: Parameter and Input Discovery
 version: 1.0.0
 category: discovery

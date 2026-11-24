@@ -62,7 +62,7 @@ def test_hackerone_report_builds_xss_skill_update_candidate():
 
     assert profile["report_id"] == "124975"
     assert profile["technical_signals"][0]["type"] == "fact"
-    assert candidate["target_skill_id"] == "skill.vuln.xss"
+    assert candidate["target_skill_id"] == "skill.family.xss"
     assert "HackerOne Report 124975" in candidate["candidate_markdown"]
     assert "<script>alert(1)</script>" in candidate["candidate_markdown"]
 
@@ -78,21 +78,22 @@ def test_hackerone_manifest_expands_more_than_100_reports():
 
 
 def test_hackerone_learning_maps_common_gist_classes_to_real_skills():
+    # Alvos canônicos: famílias skill.family.* (skills/families/<familia>.md).
     cases = {
-        "Cross-Site Request Forgery (CSRF)": "skill.vuln.csrf",
-        "Open Redirect": "skill.vuln.open_redirect",
-        "Clickjacking misconfiguration": "skill.vuln.clickjacking",
-        "Path Traversal": "skill.vuln.path_traversal",
-        "OS Command Injection": "skill.vuln.command_injection",
-        "Information Disclosure": "skill.vuln.information_disclosure",
-        "Uncontrolled Resource Consumption": "skill.vuln.resource_consumption",
-        "Heap Overflow": "skill.vuln.component_memory_corruption",
-        "Double Free": "skill.vuln.component_memory_corruption",
-        "XML Entity Expansion": "skill.vuln.xxe",
-        "CORS bypass on API endpoint": "skill.vuln.cors_misconfiguration",
-        "Cleartext Storage of Sensitive Information": "skill.vuln.crypto_storage",
-        "Business Logic Errors": "skill.vuln.business_logic",
-        "Privilege Escalation": "skill.vuln.business_logic",
+        "Cross-Site Request Forgery (CSRF)": "skill.family.csrf",
+        "Open Redirect": "skill.family.open_redirect",
+        "Clickjacking misconfiguration": "skill.family.clickjacking",
+        "Path Traversal": "skill.family.path_traversal",
+        "OS Command Injection": "skill.family.rce",
+        "Information Disclosure": "skill.family.info_exposure",
+        "Uncontrolled Resource Consumption": "skill.family.rate_limiting",
+        "Heap Overflow": "skill.family.vulnerable_dependency",
+        "Double Free": "skill.family.vulnerable_dependency",
+        "XML Entity Expansion": "skill.family.xxe",
+        "CORS bypass on API endpoint": "skill.family.cors",
+        "Cleartext Storage of Sensitive Information": "skill.family.weak_encoding",
+        "Business Logic Errors": "skill.family.business_logic",
+        "Privilege Escalation": "skill.family.business_logic",
     }
 
     for vulnerability_type, skill_id in cases.items():

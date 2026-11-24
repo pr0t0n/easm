@@ -133,10 +133,13 @@ _ACTION_TEMPLATES: dict[str, dict[str, Any]] = {
 # "Extension" sections added to each this session. A new skill written the
 # same way needs to be added here by hand; there is no generic way to detect
 # "this skill has no code" from the frontmatter alone.
+# Ids canônicos de família (skill.family.*) — os legados skill.vuln.bola_bfla,
+# skill.idor_object_authorization e skill.vuln.rbac_role_self_escalation
+# convergem para estas famílias via test_families.family_for_skill_id.
 _SKILL_PROBE_CANDIDATES = {
-    "skill.vuln.bola_bfla",
-    "skill.idor_object_authorization",
-    "skill.vuln.rbac_role_self_escalation",
+    "skill.family.bola_bfla",
+    "skill.family.idor",
+    "skill.family.broken_access_control",
 }
 
 

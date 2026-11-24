@@ -55,8 +55,15 @@ def _retrigger_authenticated_zap(db: Session, scan: ScanJob) -> int:
             return 0
         anchor_item_id = anchor_item[0]
 
+        from app.services.scan_state import (
+            POSTPROCESSOR_DONE_PREFIX,
+            POSTPROCESSOR_LEDGER_PREFIX,
+            delete_shard,
+            get_postprocessor_ledger,
+        )
+
         state = dict(scan.state_data or {})
-        ledger = dict(state.get("postprocessor_ledger") or {})
+        ledger = get_postprocessor_ledger(db, scan.id, state)
         # Clear any existing "zap:<target>" ledger entry whose host is in scope,
         # regardless of exact target-string format (bare host vs full URL) —
         # the original entry's key may not match a freshly-built string exactly.
@@ -67,6 +74,9 @@ def _retrigger_authenticated_zap(db: Session, scan: ScanJob) -> int:
             host = host_from_scope_reference(key.split(":", 1)[1])
             if host and host in authorized_scope:
                 ledger.pop(key, None)
+                # M6: a fonte autoritativa é o shard — remover lá também.
+                delete_shard(db, scan.id, f"{POSTPROCESSOR_LEDGER_PREFIX}{key}")
+                delete_shard(db, scan.id, f"{POSTPROCESSOR_DONE_PREFIX}{key}")
                 cleared += 1
         if cleared:
             state["postprocessor_ledger"] = ledger

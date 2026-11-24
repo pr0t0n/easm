@@ -1,5 +1,7 @@
 ---
 skill_id: skill.discovery.endpoint_discovery
+superseded_by: skill.family.recon
+family_id: recon
 name: Endpoint and Content Discovery
 version: 1.0.0
 category: discovery

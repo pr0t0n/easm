@@ -97,7 +97,9 @@ def build_attack_paths(db: Session, scan_id: int, job=None, max_paths: int = 20)
 
     state = dict(job.state_data or {})
     objectives = list(state.get("crown_jewels") or [])
-    paths = correlate_attack_signals(signals, objectives, max_paths=max_paths)
+    paths = correlate_attack_signals(
+        signals, objectives, max_paths=max_paths, enforce_evidence_integrity=True
+    )
     for path in paths:
         max_rank = 9
         for step in path["steps"]:

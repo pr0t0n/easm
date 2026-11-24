@@ -231,6 +231,7 @@ def test_verify_nosql_merges_extra_operators():
 def test_all_active_families_have_complete_packs():
     from app.services.operational_skills import BUILTIN_SKILL_PACKS
     from app.services.vuln_family import FAMILY_LABELS
+    from app.services.test_families import FAMILY_BY_ID
 
     active = {
         f for f in FAMILY_LABELS
@@ -241,6 +242,14 @@ def test_all_active_families_have_complete_packs():
     active.add("nosql_injection")
     missing = sorted(f for f in active if f not in BUILTIN_SKILL_PACKS)
     assert not missing, f"famílias sem pack completo: {missing}"
+    # Famílias que não são de teste técnico (governance, bas, reporting) têm
+    # pack metodológico — sem validators de exploit.
+    non_test = {
+        fid for fid, fam in FAMILY_BY_ID.items()
+        if str(fam.get("kind") or "") not in {"vuln_test", "discovery", "recon"}
+    }
     for fam, pack in BUILTIN_SKILL_PACKS.items():
         assert pack.get("evidence_bar", {}).get("policy"), fam
+        if fam in non_test:
+            continue
         assert pack.get("validators"), fam

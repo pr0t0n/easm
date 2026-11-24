@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 
@@ -35,6 +36,19 @@ def classify_poc_work_item(item: Any) -> dict[str, Any]:
         }
     if status not in {"completed", "done"}:
         return {"result": "candidate", "reason": "validator_not_terminal", "positive_signal": False, "negative_signal": False}
+
+    # Sonda RAW de porta (nc_probe): veredito vem do texto do nc, não de
+    # padrões de vulnerabilidade. "succeeded" = porta respondeu ao connect
+    # (confirma exposição TCP); "refused" = refuta. Timeout/sem saída NÃO é
+    # prova negativa (rede filtrada/lenta ≠ porta fechada).
+    if tool.startswith("nc-probe") or tool == "nc":
+        if "easm_tcp_refused" in blob or "connection refused" in blob:
+            return {"result": "refuted", "reason": "nc_probe:connection_refused", "positive_signal": False, "negative_signal": True}
+        # Variantes de saída do nc: "Connection to h 2000 port [tcp/*] succeeded!"
+        # (OpenBSD) e "h [ip] 2000 (cisco-sccp) open" (traditional/Debian).
+        if "easm_tcp_open" in blob or "succeeded" in blob or re.search(r"\bopen\b", blob):
+            return {"result": "confirmed", "reason": "nc_probe:connect_succeeded", "positive_signal": True, "negative_signal": False}
+        return {"result": "candidate", "reason": "nc_probe:sem_veredito_timeout_nao_e_refutacao", "positive_signal": False, "negative_signal": False}
 
     structured_negative = _structured_negative(parsed)
     negative = structured_negative or next((pattern for pattern in NEGATIVE_PATTERNS if pattern in blob), "")

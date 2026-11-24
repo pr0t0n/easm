@@ -1,5 +1,7 @@
 ---
 skill_id: skill.recon.subdomain_enumeration
+superseded_by: skill.family.recon
+family_id: recon
 name: Subdomain Enumeration
 version: 1.0.0
 category: reconnaissance

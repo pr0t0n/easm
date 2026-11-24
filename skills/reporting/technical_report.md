@@ -1,5 +1,7 @@
 ---
 skill_id: "skill.technical_report"
+superseded_by: skill.family.reporting
+family_id: reporting
 name: "Technical Campaign Report"
 version: "1.0.0"
 status: "approved"

@@ -517,3 +517,87 @@ def complete_processor_checkpoint(
     checkpoint.checkpoint_metadata = {**dict(checkpoint.checkpoint_metadata or {}), "result": dict(result or {})}
     db.add(checkpoint)
     db.flush()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# M5 — pending não é estado terminal de processador
+# ─────────────────────────────────────────────────────────────────────────────
+# Checkpoints criados por processor_should_run ficavam "pending" para sempre
+# quando a pré-condição nunca se satisfazia no scan (scan #17: bola-bfla
+# pending×7 em scan external — exige contexto internal + sessão válida).
+# O quality gate chama resolve_stale_pending_processor_checkpoints ao concluir:
+# cada pendência vira blocked_* com razão e AÇÃO explícita para o operador,
+# e o scan_quality credita a família como atribuída (não executada) em vez de
+# acusar gap silencioso. Se o scan for estendido depois, processor_should_run
+# reabre o checkpoint (status != completed → run=True) e o ciclo se repete.
+PROCESSOR_BLOCK_REASONS: dict[str, tuple[str, str]] = {
+    "bola-bfla": (
+        "blocked_missing_auth",
+        "Fornecer par de identidades válidas (usuário A/B) ou habilitar registro "
+        "self-service no alvo; testes horizontais BOLA/BFLA exigem duas sessões reais.",
+    ),
+    "type-juggling-probe": (
+        "blocked_no_parameterized_surface",
+        "Nenhuma requisição parametrizada descoberta; ampliar descoberta de "
+        "parâmetros (arjun, ffuf-params, paramspider) ou fornecer coleção de requests.",
+    ),
+    "user-enum-probe": (
+        "blocked_no_parameterized_surface",
+        "Nenhum formulário de login/registro/recuperação parametrizado descoberto; "
+        "ampliar crawl autenticado ou indicar endpoints de autenticação.",
+    ),
+    "smuggling-probe": (
+        "blocked_no_surface",
+        "Nenhuma URL HTTP descoberta para sondagem CL.TE/TE.CL; verificar "
+        "alcançabilidade/egress do runner para o alvo.",
+    ),
+}
+_DEFAULT_PROCESSOR_BLOCK = (
+    "blocked_precondition_absent",
+    "Pré-condição do processador não satisfeita neste scan; revisar inventário "
+    "descoberto e pré-requisitos da família correspondente.",
+)
+
+
+def block_processor_checkpoint(
+    db: Session,
+    checkpoint: ProcessorCheckpoint,
+    *,
+    reason: str,
+    operator_action: str = "",
+) -> None:
+    checkpoint.status = str(reason)[:40]
+    checkpoint.updated_at = datetime.now()
+    checkpoint.checkpoint_metadata = {
+        **dict(checkpoint.checkpoint_metadata or {}),
+        "blocked_reason": str(reason),
+        "operator_action": str(operator_action or ""),
+        "blocked_at": datetime.now().isoformat(),
+    }
+    db.add(checkpoint)
+    db.flush()
+
+
+def resolve_stale_pending_processor_checkpoints(db: Session, scan: ScanJob) -> list[dict[str, str]]:
+    """Converte checkpoints pending em blocked_* com razão/ação explícita.
+
+    Chamado pelo quality gate na terminalização do scan. Retorna a lista do
+    que foi resolvido (para log/auditoria).
+    """
+    rows = (
+        db.query(ProcessorCheckpoint)
+        .filter(
+            ProcessorCheckpoint.scan_job_id == scan.id,
+            ProcessorCheckpoint.status == "pending",
+        )
+        .order_by(ProcessorCheckpoint.id.asc())
+        .all()
+    )
+    resolved: list[dict[str, str]] = []
+    for row in rows:
+        reason, action = PROCESSOR_BLOCK_REASONS.get(
+            str(row.processor_name or ""), _DEFAULT_PROCESSOR_BLOCK
+        )
+        block_processor_checkpoint(db, row, reason=reason, operator_action=action)
+        resolved.append({"processor": str(row.processor_name or ""), "reason": reason})
+    return resolved

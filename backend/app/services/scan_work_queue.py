@@ -404,6 +404,11 @@ MEDIUM_TOOLS = {
 OOB_TOOLS = {"interactsh", "interactsh-client"}
 MANUAL_TOOLS = {"manual_review", "manual_correlation", "manual_http_probe", "report-builder", "manual_scope_review"}
 
+# Sondas RAW de TCP — existem exatamente para portas SEM superfície HTTP
+# (ex.: refutar/confirmar tcpwrapped). Exigir superfície HTTP delas
+# contradiz o propósito: o gate no_http_surface nunca pode pular nc-probe.
+RAW_TCP_PROBE_TOOLS = {"nc-probe", "ncat-probe", "banner-grab"}
+
 WEB_HEAVY_PHASES = {
     # P06 is the HTTP/surface fingerprint gate itself. It must run after P02
     # even when HTTP is not yet known; otherwise httpx/whatweb/curl are skipped
@@ -594,12 +599,23 @@ def _phase_tools(phase_id: str) -> list[str]:
 
 def _skill_ids_for_phase_tool(phase_id: str, tool_name: str) -> list[str]:
     """Return skills that should be credited for a phase/tool work item."""
+    try:
+        from app.services.test_families import family_for_skill_id
+    except Exception:
+        family_for_skill_id = None
+
+    def _canon(skill_id: str) -> str:
+        if family_for_skill_id is None:
+            return skill_id
+        family_id = str(family_for_skill_id(skill_id) or "")
+        return f"skill.family.{family_id}" if family_id else skill_id
+
     contract = PHASE_CONTRACTS.get(phase_id) or {}
-    skills = [str(s) for s in contract.get("required_skills") or [] if str(s)]
+    skills = [_canon(str(s)) for s in contract.get("required_skills") or [] if str(s)]
     tool = str(tool_name or "").strip()
     bound = (PHASE_TOOL_BINDINGS.get(phase_id) or {}).get(tool)
     if bound is not None:
-        allowed = {str(s) for s in bound}
+        allowed = {_canon(str(s)) for s in bound}
         skills = [s for s in skills if s in allowed]
     return list(dict.fromkeys(skills))
 
@@ -1993,6 +2009,8 @@ def _requires_http_surface(phase_id: str, tool_name: str) -> bool:
     if str(phase_id or "") == "P06":
         return False
     tool = str(tool_name or "").strip().lower()
+    if tool in RAW_TCP_PROBE_TOOLS:
+        return False
     return phase_id in WEB_HEAVY_PHASES or tool in HTTP_SURFACE_TOOLS or tool in HTTP_NUCLEI_TOOLS or tool.startswith("nuclei-")
 
 

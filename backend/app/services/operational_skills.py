@@ -58,6 +58,16 @@ BUILTIN_SKILL_PACKS: dict[str, dict[str, Any]] = {
             {"stage": 1, "tool": "nuclei-sqli", "profile": "nuclei_sqli", "note": "templates de detecção"},
             {"stage": 2, "tool": "sqlmap", "profile": "sqlmap", "note": "PROVA MÍNIMA = mapeamento de tabelas (--tables) + amostra mínima redigida"},
         ],
+        "smell_rules": [
+            {
+                "id": "sqli-error-smell",
+                "when_text": r"sql syntax|mysql_|pg_query|ORA-\d{4}|sqlite3?\.|odbc.*error|unclosed quotation",
+                "tool": "nuclei-sqli",
+                "target_kind": "url",
+                "max_items": 1,
+                "note": "Erro de banco refletido na resposta — confirmar com templates sqli no endpoint exato",
+            },
+        ],
         "evidence_bar": {
             "strong": ["mapeamento de tabelas/colunas executado", "booleano consistente (1=1 vs 1=2) com diferença de CONTEÚDO", "erro SQL refletido com query visível"],
             "weak": ["WAF block page", "delta de tamanho isolado"],
@@ -142,6 +152,16 @@ BUILTIN_SKILL_PACKS: dict[str, dict[str, Any]] = {
         "validators": [
             {"stage": 1, "tool": "nuclei-ssrf", "profile": "nuclei_ssrf", "note": "detecção por templates"},
             {"stage": 2, "tool": "curl", "profile": "curl_probe", "note": "prova manual com callback OOB"},
+        ],
+        "smell_rules": [
+            {
+                "id": "ssrf-url-param-smell",
+                "when_text": r"[?&](url|uri|target|dest|redirect|callback|webhook|feed|host|site|path|domain)=https?%3A|[?&](url|uri|target|dest|callback|webhook)=https?://",
+                "tool": "nuclei-ssrf",
+                "target_kind": "url",
+                "max_items": 1,
+                "note": "Parâmetro de URL remota observado — vetor clássico de SSRF, validar com templates",
+            },
         ],
         "evidence_bar": {
             "strong": ["callback OOB recebido do alvo", "conteúdo de metadata interna na resposta"],
@@ -510,6 +530,30 @@ BUILTIN_SKILL_PACKS: dict[str, dict[str, Any]] = {
 }
 
 
+# ── Merge do registro canônico de famílias (test_families.py) ───────────────
+# Toda família canônica TEM um pack: os builtins acima (mais detalhados, com
+# histórico) prevalecem; famílias sem builtin próprio recebem o pack do
+# registro. Aliases legados (lfi→lfri, tls_ssl→tls_certificate) apontam para
+# o pack da família canônica.
+def _merge_canonical_family_packs() -> None:
+    try:
+        from app.services.test_families import TEST_FAMILIES
+    except Exception:
+        return
+    for fam in TEST_FAMILIES:
+        pack = dict(fam.get("pack") or {})
+        if not pack:
+            continue
+        existing = BUILTIN_SKILL_PACKS.get(fam["id"])
+        if existing is None:
+            BUILTIN_SKILL_PACKS[fam["id"]] = pack
+        for legacy in fam.get("legacy_family_ids") or []:
+            BUILTIN_SKILL_PACKS.setdefault(str(legacy), BUILTIN_SKILL_PACKS[fam["id"]])
+
+
+_merge_canonical_family_packs()
+
+
 _OPERATOR_RE = re.compile(r"\[\$(\w{1,12})\]")
 _SAFE_NOSQL_OPS = {"[$ne]", "[$gt]", "[$regex]", "[$eq]", "[$nin]", "[$exists]"}
 _UNSAFE_NOSQL = {"[$where]", "[$mapReduce]", "[$accumulator]", "[$function]"}
@@ -608,6 +652,7 @@ def rebuild_packs_from_corpus(db: Any, *, limit: int = 5000) -> dict[str, int]:
                 manual_techniques=list(b.get("manual_techniques") or []),
                 validators=list(b.get("validators") or []),
                 evidence_bar=dict(b.get("evidence_bar") or {}),
+                smell_rules=list(b.get("smell_rules") or []),
                 sources=[], quality_score=0.0, h1_depth=0,
                 platform_complete=bool(b.get("platform_complete")),
             ))
@@ -618,7 +663,12 @@ def rebuild_packs_from_corpus(db: Any, *, limit: int = 5000) -> dict[str, int]:
 
 def get_operational_skill(db: Any, family: str) -> dict[str, Any]:
     """O que os probes consomem: builtin + enriquecimento H1 do Factory."""
-    fam = str(family or "").strip().lower()
+    try:
+        from app.services.test_families import canonical_family_id
+
+        fam = canonical_family_id(family)
+    except Exception:
+        fam = str(family or "").strip().lower()
     builtin = BUILTIN_SKILL_PACKS.get(fam, {})
     out: dict[str, Any] = {
         "family": fam or "unknown",
@@ -626,6 +676,7 @@ def get_operational_skill(db: Any, family: str) -> dict[str, Any]:
         "manual_techniques": list(builtin.get("manual_techniques") or []),
         "validators": list(builtin.get("validators") or []),
         "evidence_bar": dict(builtin.get("evidence_bar") or {}),
+        "smell_rules": list(builtin.get("smell_rules") or []),
         "platform_complete": bool(builtin.get("platform_complete")),
         "h1_depth": 0,
         "quality_score": 0.0,
@@ -639,6 +690,7 @@ def get_operational_skill(db: Any, family: str) -> dict[str, Any]:
             out["manual_techniques"] = list(row.manual_techniques or out["manual_techniques"])
             out["validators"] = list(row.validators or out["validators"])
             out["evidence_bar"] = dict(row.evidence_bar or out["evidence_bar"])
+            out["smell_rules"] = list(row.smell_rules or out["smell_rules"])
             out["platform_complete"] = bool(row.platform_complete)
             out["h1_depth"] = int(row.h1_depth or 0)
             out["quality_score"] = float(row.quality_score or 0.0)

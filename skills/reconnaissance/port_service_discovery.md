@@ -1,5 +1,7 @@
 ---
 skill_id: skill.recon.port_service_discovery
+superseded_by: skill.family.recon
+family_id: recon
 name: Port and Service Discovery
 version: 1.0.0
 category: reconnaissance
