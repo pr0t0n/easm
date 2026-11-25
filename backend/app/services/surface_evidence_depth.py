@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import Counter
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 from sqlalchemy.orm import Session
 
@@ -34,6 +34,43 @@ def _target_keys(value: Any) -> set[str]:
     return {item for item in keys if item}
 
 
+def _route_keys(value: Any) -> set[str]:
+    """Chave de rota lógica: host + path decodificado (case-insensitive) +
+    nomes de parâmetros ordenados (valores são instâncias, não rotas).
+
+    Gera também uma variante sem o primeiro segmento do path para tolerar
+    divergência de diretório virtual entre inventário e execução
+    (scan #18: inventário gravou /api/Ciac/X enquanto a execução usou
+    /RBAC141/api/Ciac/X — a mesma rota montada em prefixo diferente)."""
+    raw = str(value or "").strip()
+    if not raw or raw.startswith("__batch__"):
+        return set()
+    try:
+        decoded = unquote(raw)
+        parsed = urlparse(decoded if "://" in decoded else f"https://{decoded}")
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return set()
+        path = parsed.path or "/"
+        query = parsed.query
+        # URLs gravadas com o query escapado dentro do path
+        # (DownloadEspecificacao%3Fid%3D1): depois do decode o '?' volta a
+        # separar path de query.
+        if "?" in path:
+            path, extra = path.split("?", 1)
+            query = f"{query}&{extra}" if query else extra
+        path = path.lower()
+        param_names = ",".join(sorted({k.lower() for k, _ in parse_qsl(query, keep_blank_values=True)}))
+        keys = {f"{host}|{path}|{param_names}"}
+        segments = [segment for segment in path.split("/") if segment]
+        if len(segments) > 1:
+            trimmed = "/" + "/".join(segments[1:])
+            keys.add(f"{host}|{trimmed}|{param_names}")
+        return keys
+    except Exception:
+        return set()
+
+
 def build_surface_evidence_snapshot(
     db: Session,
     job: ScanJob,
@@ -52,7 +89,11 @@ def build_surface_evidence_snapshot(
         from app.models.models import ScanWorkItem
 
         items = db.query(ScanWorkItem).filter(ScanWorkItem.scan_job_id == job.id).all()
-    endpoint_keys = {int(row.id): _target_keys(row.url) | _target_keys(row.normalized_url) for row in endpoints}
+    endpoint_keys = {
+        int(row.id): _target_keys(row.url) | _target_keys(row.normalized_url)
+        | _route_keys(row.url) | _route_keys(row.normalized_url)
+        for row in endpoints
+    }
     executed_keys: set[str] = set()
     analyzed_keys: set[str] = set()
     for item in items:
@@ -62,13 +103,16 @@ def build_surface_evidence_snapshot(
         metadata = dict(getattr(item, "item_metadata", None) or {})
         for value in (metadata.get("surface_target"), metadata.get("execution_target"), getattr(item, "target", "")):
             executed_keys.update(_target_keys(value))
+            executed_keys.update(_route_keys(value))
         result = dict(getattr(item, "result", None) or {})
         parsed = result.get("parsed_result") if isinstance(result.get("parsed_result"), dict) else result
         for row in list(parsed.get("response_observations") or []):
             if isinstance(row, dict):
                 # O runner api-skill-top20 grava a URL na chave "endpoint";
                 # aceitar as duas formas para a atividade não ficar invisível.
-                executed_keys.update(_target_keys(row.get("url") or row.get("endpoint") or row.get("target")))
+                observed = row.get("url") or row.get("endpoint") or row.get("target")
+                executed_keys.update(_target_keys(observed))
+                executed_keys.update(_route_keys(observed))
         for value in list(metadata.get("surface_ids") or []):
             analyzed_keys.add(str(value))
     endpoint_activity = {
@@ -85,11 +129,22 @@ def build_surface_evidence_snapshot(
         for row in observations
         if row.endpoint_id is not None and bool(dict(row.observation_metadata or {}).get("response_headers"))
     )
+    # Probe de rede terminal (DNS/timeout/disconnect): o host não responde,
+    # logo não existem headers para analisar — evidência negativa terminal,
+    # não pendência de análise.
+    endpoint_probe_terminal = {
+        int(row.endpoint_id)
+        for row in observations
+        if row.endpoint_id is not None and bool(dict(row.observation_metadata or {}).get("probe_terminal"))
+    }
     js_downloaded = [row for row in js_assets if str(row.download_status or "").lower() in {"downloaded", "complete", "completed", "ok"}]
     js_analyzed = [row for row in js_assets if str(row.analysis_status or "").lower() in {"analyzed", "parsed", "complete", "completed", "ok"}]
     method_counts = Counter(str(row.method or "GET").upper() for row in endpoints)
     missing_endpoint_ids = [int(row.id) for row in endpoints if not endpoint_activity.get(int(row.id), False)]
-    missing_header_endpoint_ids = [int(row.id) for row in endpoints if int(row.id) not in endpoint_headers]
+    missing_header_endpoint_ids = [
+        int(row.id) for row in endpoints
+        if int(row.id) not in endpoint_headers and int(row.id) not in endpoint_probe_terminal
+    ]
     missing_js_ids = [int(row.id) for row in js_assets if int(row.id) not in {int(item.id) for item in js_analyzed}]
     activity_metrics = summarize_skill_activity_execution(items)
     gaps: list[dict[str, Any]] = []
@@ -136,6 +191,7 @@ def build_surface_evidence_snapshot(
         "endpoint_observations": len(observations),
         "observed_requests": len(requests),
         "routes_with_headers": len(endpoint_headers),
+        "routes_probe_terminal": len(endpoint_probe_terminal),
         "services": len(services),
         "js_assets": len(js_assets),
         "js_downloaded": len(js_downloaded),

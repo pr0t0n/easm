@@ -1017,15 +1017,31 @@ def _build_aggressive_depth_requirements(
         )
         combined_p13_text = f"{p13_result_text} {p13_artifact_text}"
         attribution_verified = "observed_per_identity" in combined_p13_text
+        if attribution_verified:
+            p13_attribution_status = "met"
+            p13_attribution_missing: list[str] = []
+        elif not valid_sessions:
+            # Atribuição de objeto por identidade exige AO MENOS duas
+            # identidades autenticadas válidas (par horizontal). Scan externo
+            # sem nenhuma sessão válida não tem como instanciar o par — é
+            # pré-condição ausente (espelha blocked_missing_second_identity),
+            # não etapa esquecida. O probe anônimo continua registrado nos
+            # itens P13 e o evidence abaixo documenta o motivo.
+            p13_attribution_status = "not_applicable"
+            p13_attribution_missing = ["dual_identity_material_absent"]
+        else:
+            p13_attribution_status = "missing"
+            p13_attribution_missing = ["cross_identity_object_attribution_not_confirmed"]
         add_requirement(
             "p13_cross_identity_object_attribution_verified",
-            "met" if attribution_verified else "missing",
-            [] if attribution_verified else ["cross_identity_object_attribution_not_confirmed"],
+            p13_attribution_status,
+            p13_attribution_missing,
             "medium",
             {
                 "matrix_ran": p13_matrix_ran,
                 "observed_per_identity_seen": attribution_verified,
                 "unverified_shared_endpoint_seen": "unverified_shared_endpoint" in combined_p13_text,
+                "valid_auth_sessions": len(valid_sessions),
             },
         )
     add_surface_execution_requirement(
