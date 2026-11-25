@@ -2840,6 +2840,15 @@ def run_scan_quality_gate(db: Session, job: ScanJob) -> dict[str, Any]:
             validation_changes["internal_context_pending_items"] = pending_internal
     except Exception as exc:  # noqa: BLE001
         validation_changes["execution_context_diff"] = {"error": str(exc)[:500]}
+    try:
+        from app.services.execution_context_service import backfill_http_probe_observations
+
+        backfill = backfill_http_probe_observations(db, job)
+        if int(backfill.get("observations") or 0) > 0:
+            validation_changes["http_probe_backfill"] = backfill
+            db.flush()
+    except Exception as exc:  # noqa: BLE001 — backfill nunca bloqueia o gate
+        validation_changes["http_probe_backfill"] = {"error": str(exc)[:500]}
     quality = build_scan_quality(db, job)
     depth_requirements = dict(quality.get("depth_requirements") or {})
     if depth_requirements.get("enforced"):
@@ -3367,18 +3376,45 @@ def _schedule_quality_gap_drain_items(db: Session, job: ScanJob, quality: dict[s
             skipped += 1
             return
         existing = (
-            db.query(ScanWorkItem.id)
+            db.query(ScanWorkItem)
             .filter(
                 ScanWorkItem.scan_job_id == job.id,
                 ScanWorkItem.phase_id == phase_id,
                 ScanWorkItem.tool_name == tool_name[:120],
                 ScanWorkItem.target == target[:500],
-                ScanWorkItem.status.in_(["queued", "retry", "dispatched", "running", "submitted", "completed", "done"]),
             )
             .first()
         )
-        if existing:
-            skipped += 1
+        if existing is not None:
+            existing_status = str(existing.status or "").lower()
+            if existing_status in {"queued", "retry", "dispatched", "running", "submitted", "completed", "done"}:
+                skipped += 1
+                return
+            # A constraint uq_scan_work_items_scan_phase_tool_target proíbe uma
+            # segunda linha com a mesma chave — requeue in place do item
+            # terminal malsucedido (skipped/failed/blocked/timeout), mantendo a
+            # trilha de auditoria na mesma linha.
+            meta = apply_phase_tool_metadata({
+                **dict(existing.item_metadata or {}),
+                "source": "quality_gate",
+                "engine": "quality_gap_drain",
+                "quality_gap_drain": True,
+                "quality_gap_area": gap_area,
+                "drain_requeue_of_status": existing_status,
+                **extra_meta,
+            }, phase_id, tool_name, source="quality_gate")
+            existing.status = "queued"
+            existing.attempts = 0
+            existing.last_error = None
+            existing.lease_until = None
+            existing.started_at = None
+            existing.finished_at = None
+            existing.item_metadata = meta
+            existing.updated_at = datetime.now()
+            db.add(existing)
+            scheduled += 1
+            budget -= 1
+            drain_items.append({"phase_id": phase_id, "tool_name": tool_name, "target": target[:120], "gap_area": gap_area, "requeued_item_id": int(existing.id)})
             return
         meta = apply_phase_tool_metadata({
             "source": "quality_gate",

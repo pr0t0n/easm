@@ -195,7 +195,7 @@ def test_quality_gap_drain_converte_gaps_em_work_items_da_fila_padrao():
 
 def test_quality_gap_drain_dedup_nao_reenfileira_item_ja_executado():
     endpoints = [_Row(id=7480, url="https://alvo/pesquisar?x=1")]
-    existing = [SimpleNamespace(id=1)]
+    existing = [SimpleNamespace(id=1, status="completed")]
     db = _DB(endpoints=endpoints, existing_items=existing)
     job = SimpleNamespace(id=18, state_data={})
     quality = {"gaps": [{"area": "surface_endpoint_execution", "endpoint_ids": [7480]}]}
@@ -204,6 +204,41 @@ def test_quality_gap_drain_dedup_nao_reenfileira_item_ja_executado():
 
     assert result["scheduled"] == 0
     assert result["skipped"] == 1
+
+
+def test_quality_gap_drain_reenfileira_in_place_item_terminal_malsucedido():
+    """A constraint uq_scan_work_items_scan_phase_tool_target proíbe segunda
+    linha com a mesma chave — item skipped/failed é requeue in place, não
+    INSERT duplicado (IntegrityError no redrive do scan #18)."""
+    endpoints = [_Row(id=7361, url="https://educator.anac.gov.br/TSPD/abc?type=5")]
+    existing = SimpleNamespace(
+        id=26216,
+        status="skipped",
+        attempts=1,
+        last_error="superseded_by_replan:1",
+        lease_until=None,
+        started_at=None,
+        finished_at=None,
+        item_metadata={"anterior": True},
+        updated_at=None,
+    )
+    db = _DB(endpoints=endpoints, existing_items=[existing])
+    job = SimpleNamespace(id=18, state_data={})
+    quality = {"gaps": [{"area": "surface_header_analysis", "endpoint_ids": [7361]}]}
+
+    result = _schedule_quality_gap_drain_items(db, job, quality)
+
+    assert result["scheduled"] == 1
+    assert result["skipped"] == 0
+    assert existing.status == "queued"
+    assert existing.attempts == 0
+    assert existing.last_error is None
+    meta = dict(existing.item_metadata or {})
+    assert meta["quality_gap_drain"] is True
+    assert meta["drain_requeue_of_status"] == "skipped"
+    assert meta["anterior"] is True
+    # nenhuma linha nova: o requeue aconteceu na linha existente
+    assert not [row for row in db.added if row.__class__.__name__ == "ScanWorkItem"]
 
 
 def test_quality_gap_drain_ignora_gaps_nao_drenaveis():
@@ -296,3 +331,39 @@ def test_http_observations_curl_headers_raw_vira_evidencia_positiva():
     assert observations[target], "curl-headers com 302 deveria gerar observação"
     assert observations[target][0]["status_code"] == 302
     assert observations[target][0]["final_url"] == "/rbac141/ciac/pesquisar"
+
+
+def test_backfill_http_probe_observations_rematerializa_itens_historicos(monkeypatch):
+    """O hook de poll só cobre itens que terminam depois do deploy; o gate
+    rematerializa o histórico inteiro (idempotente) antes de avaliar gaps."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7343, url="http://dcertaws.anac.gov.br", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    historic = SimpleNamespace(
+        id=25178,
+        tool_name="curl-headers",
+        status="completed",
+        target="dcertaws.anac.gov.br",
+        last_error=None,
+        execution_context="external",
+        item_metadata={},
+        result={"stdout_full": "HTTP/1.1 301 Moved Permanently\r\nLocation: https://dcertaws.anac.gov.br/\r\n\r\n"},
+    )
+    not_probe = SimpleNamespace(
+        id=1, tool_name="nmap", status="completed", target="dcertaws.anac.gov.br",
+        last_error=None, execution_context="external", item_metadata={}, result={},
+    )
+    db = _DB(endpoints=[endpoint], existing_items=[historic, not_probe])
+
+    summary = ecs.backfill_http_probe_observations(db, SimpleNamespace(id=18))
+
+    assert summary["items_scanned"] == 2  # o fake não filtra por tool; o materializador ignora não-probe
+    assert summary["items_materialized"] == 1
+    assert upserted and upserted[0]["endpoint"] is endpoint
+    assert upserted[0]["status_code"] == 301

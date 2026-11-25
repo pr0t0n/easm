@@ -842,3 +842,33 @@ def materialize_http_probe_observations(db: Session, scan: ScanJob, item: Any) -
             )
             materialized += 1
     return materialized
+
+
+def backfill_http_probe_observations(db: Session, scan: ScanJob) -> dict[str, int]:
+    """Re-materializa probes HTTP históricos do scan.
+
+    O hook de poll só cobre itens que terminam DEPOIS do deploy; itens
+    curl-headers/httpx/curl concluídos antes guardam status+headers no stdout
+    sem nunca virar observação. O quality gate chama este backfill antes de
+    avaliar os gaps de superfície para que a evidência já coletada pelo fluxo
+    conte — idempotente (upsert por endpoint+contexto).
+    """
+    from app.models.models import ScanWorkItem
+
+    items = (
+        db.query(ScanWorkItem)
+        .filter(
+            ScanWorkItem.scan_job_id == scan.id,
+            ScanWorkItem.tool_name.in_(sorted(_HTTP_PROBE_TOOLS)),
+            ScanWorkItem.status.in_(("completed", "done", "failed", "timeout", "blocked", "skipped")),
+        )
+        .all()
+    )
+    materialized = 0
+    touched = 0
+    for item in items:
+        count = materialize_http_probe_observations(db, scan, item)
+        if count:
+            materialized += count
+            touched += 1
+    return {"items_scanned": len(items), "items_materialized": touched, "observations": materialized}
