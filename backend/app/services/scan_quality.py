@@ -88,6 +88,7 @@ QUALITY_GATE_MAX_ROUNDS = 4
 QUALITY_GATE_MAX_POC_PER_ROUND = 50
 QUALITY_GATE_MAX_REQUEUES_PER_ROUND = 25
 QUALITY_GATE_MAX_FALLBACKS_PER_ROUND = 20
+QUALITY_GATE_MAX_GAP_DRAIN_PER_ROUND = 60
 # A hard block (completion_allowed=False) previously set status="blocked" and
 # scheduled nothing further -- a scan could sit there indefinitely with zero
 # follow-up activity (confirmed live: 40+ hours, no retry log entries after
@@ -2886,6 +2887,10 @@ def run_scan_quality_gate(db: Session, job: ScanJob) -> dict[str, Any]:
     if int(fallback_result.get("scheduled", 0) or 0) > 0:
         actions.append({"type": "schedule_fallback_work_items", **fallback_result})
 
+    drain_result = _schedule_quality_gap_drain_items(db, job, quality)
+    if int(drain_result.get("scheduled", 0) or 0) > 0:
+        actions.append({"type": "schedule_quality_gap_drain", **drain_result})
+
     decision = quality_gate_decision(quality, actions)
     gate_state.update({
         "status": "remediation_scheduled" if actions else ("passed" if decision["passed"] else "completed_with_gaps"),
@@ -3270,3 +3275,161 @@ def _schedule_fallback_quality_items(db: Session, job: ScanJob, weak_phase_ids: 
             message=f"quality_fallback_scheduled scheduled={scheduled} skipped={skipped}",
         ))
     return {"scheduled": scheduled, "skipped": skipped, "fallback_tools": fallback_tools[:10]}
+
+
+# ── Quality gap drain (superfície/profundidade) ──────────────────────────────
+# O gate já remediava apenas gaps de cobertura de fase (requeue/fallback). Gaps
+# de superfície (endpoint sem execução, rota sem headers) e de profundidade
+# (p13 cross-identity) ficavam eternamente visíveis porque NADA os transformava
+# em trabalho executável. Esta drenagem converte cada gap em work items reais
+# na fila padrão (mesmos contratos de apply_phase_tool_metadata), executados
+# pelo dispatcher/worker/kali de sempre — a rodada seguinte do gate reavalia e
+# o gap se fecha sozinho pelo fluxo, nunca por escrita ad-hoc no banco.
+
+_QUALITY_GAP_DRAIN_SURFACE_SPECS = {
+    "surface_endpoint_execution": {"phase_id": "P09", "tool_name": "httpx"},
+    "surface_header_analysis": {"phase_id": "P06", "tool_name": "curl-headers"},
+}
+
+_QUALITY_GAP_DRAIN_DEPTH_SPECS = {
+    "p13_cross_identity_object_attribution_verified": {"phase_id": "P13", "tool_name": "bl-test"},
+}
+
+
+def _gap_drain_object_endpoint_target(db: Session, job: ScanJob) -> str:
+    state = dict(job.state_data or {})
+    for value in list(state.get("object_reference_endpoints") or []):
+        url = str(value or "").strip()
+        if url:
+            return url[:500]
+    row = (
+        db.query(OffensiveEndpoint.url)
+        .filter(
+            OffensiveEndpoint.scan_job_id == job.id,
+            OffensiveEndpoint.url.like("%?%"),
+        )
+        .first()
+    )
+    return str(row[0])[:500] if row and row[0] else ""
+
+
+def _schedule_quality_gap_drain_items(db: Session, job: ScanJob, quality: dict[str, Any]) -> dict[str, Any]:
+    """Converte gaps drenáveis do relatório em work items reais na fila padrão.
+
+    Retorna contadores para o log de ações do gate. Dedup por fase+tool+target
+    contra itens não terminais ou já concluídos — se a execução existir mas a
+    evidência não materializar, o gap permanece visível (honesto) em vez de
+    girar em loop infinito de re-enqueue.
+    """
+    gaps = [
+        gap for gap in list(quality.get("gaps") or [])
+        if str(gap.get("area") or "") in _QUALITY_GAP_DRAIN_SURFACE_SPECS
+        or str(gap.get("area") or "") == "test_depth"
+    ]
+    if not gaps:
+        return {"scheduled": 0, "skipped": 0}
+    try:
+        from app.services.scan_work_queue import (
+            PHASE_PRIORITY,
+            _tool_profile,
+            apply_phase_tool_metadata,
+            resource_class_for_tool,
+        )
+    except Exception as exc:  # noqa: BLE001
+        db.add(ScanLog(
+            scan_job_id=job.id,
+            source="quality-gate",
+            level="WARNING",
+            message=f"quality_gap_drain_import_failed error={exc!s}"[:2000],
+        ))
+        return {"scheduled": 0, "skipped": 0}
+
+    endpoint_ids: set[int] = set()
+    for gap in gaps:
+        endpoint_ids.update(int(value) for value in list(gap.get("endpoint_ids") or [])[:200])
+    endpoint_urls: dict[int, str] = {}
+    if endpoint_ids:
+        for row in db.query(OffensiveEndpoint.id, OffensiveEndpoint.url).filter(
+            OffensiveEndpoint.scan_job_id == job.id,
+            OffensiveEndpoint.id.in_(sorted(endpoint_ids)),
+        ):
+            if row.url:
+                endpoint_urls[int(row.id)] = str(row.url)[:500]
+
+    scheduled = 0
+    skipped = 0
+    drain_items: list[dict[str, Any]] = []
+    budget = QUALITY_GATE_MAX_GAP_DRAIN_PER_ROUND
+
+    def _enqueue(phase_id: str, tool_name: str, target: str, gap_area: str, extra_meta: dict[str, Any]) -> None:
+        nonlocal scheduled, skipped, budget
+        if budget <= 0 or not target:
+            skipped += 1
+            return
+        existing = (
+            db.query(ScanWorkItem.id)
+            .filter(
+                ScanWorkItem.scan_job_id == job.id,
+                ScanWorkItem.phase_id == phase_id,
+                ScanWorkItem.tool_name == tool_name[:120],
+                ScanWorkItem.target == target[:500],
+                ScanWorkItem.status.in_(["queued", "retry", "dispatched", "running", "submitted", "completed", "done"]),
+            )
+            .first()
+        )
+        if existing:
+            skipped += 1
+            return
+        meta = apply_phase_tool_metadata({
+            "source": "quality_gate",
+            "engine": "quality_gap_drain",
+            "quality_gap_drain": True,
+            "quality_gap_area": gap_area,
+            **extra_meta,
+        }, phase_id, tool_name, source="quality_gate")
+        base_priority = PHASE_PRIORITY.get(phase_id, 100)
+        db.add(build_scan_work_item(
+            scan_job_id=job.id,
+            phase_id=phase_id[:10],
+            target=target[:500],
+            tool_name=tool_name[:120],
+            profile=_tool_profile(tool_name)[:120],
+            resource_class=resource_class_for_tool(tool_name),
+            priority=max(1, base_priority - 1),
+            status="queued",
+            attempts=0,
+            max_attempts=1,
+            item_metadata=meta,
+            created_at=datetime.now(),
+            updated_at=datetime.now(),
+        ))
+        scheduled += 1
+        budget -= 1
+        drain_items.append({"phase_id": phase_id, "tool_name": tool_name, "target": target[:120], "gap_area": gap_area})
+
+    for gap in gaps:
+        area = str(gap.get("area") or "")
+        spec = _QUALITY_GAP_DRAIN_SURFACE_SPECS.get(area)
+        if spec:
+            for endpoint_id in list(gap.get("endpoint_ids") or [])[:200]:
+                url = endpoint_urls.get(int(endpoint_id))
+                if not url:
+                    skipped += 1
+                    continue
+                _enqueue(spec["phase_id"], spec["tool_name"], url, area, {"endpoint_id": int(endpoint_id)})
+            continue
+        # test_depth: título "Profundidade agressiva incompleta: <requirement_id>"
+        requirement_id = str(gap.get("title") or "").rsplit(":", 1)[-1].strip()
+        depth_spec = _QUALITY_GAP_DRAIN_DEPTH_SPECS.get(requirement_id)
+        if depth_spec:
+            target = _gap_drain_object_endpoint_target(db, job)
+            _enqueue(depth_spec["phase_id"], depth_spec["tool_name"], target, f"test_depth:{requirement_id}", {})
+
+    if scheduled:
+        db.add(ScanLog(
+            scan_job_id=job.id,
+            source="quality-gate",
+            level="INFO",
+            message=f"quality_gap_drain_scheduled scheduled={scheduled} skipped={skipped}",
+        ))
+    return {"scheduled": scheduled, "skipped": skipped, "drain_items": drain_items[:10]}

@@ -1,0 +1,298 @@
+"""Drenagem nativa de gaps de qualidade pelo fluxo (fase + cheiro).
+
+Regressão do scan #18: gaps de superfície/profundidade ficavam eternamente
+visíveis porque nada os convertia em trabalho executável — a correção NÃO pode
+ser escrita ad-hoc no banco, tem que sair work item da fila padrão, executado
+pelo dispatcher, materializado pelo pipeline e reavaliado pelo gate.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+from app.services.execution_context_service import (
+    _parse_raw_curl_headers,
+    materialize_http_probe_observations,
+)
+from app.services.scan_quality import _schedule_quality_gap_drain_items
+
+
+class _Row:
+    """Imita sqlalchemy Row: acesso por atributo e por índice."""
+
+    def __init__(self, **values):
+        self._values = values
+        self._keys = list(values)
+
+    def __getattr__(self, name):
+        try:
+            return self._values[name]
+        except KeyError:
+            raise AttributeError(name)
+
+    def __getitem__(self, index):
+        return self._values[self._keys[index]]
+
+
+class _Query:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def filter(self, *args, **kwargs):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _DB:
+    def __init__(self, endpoints=(), existing_items=()):
+        self._endpoints = list(endpoints)
+        self._existing = list(existing_items)
+        self.added = []
+
+    def query(self, *models):
+        names = " ".join(str(getattr(m, "__name__", m)) for m in models)
+        if "OffensiveEndpoint" in names:
+            return _Query(self._endpoints)
+        if "ScanWorkItem" in names:
+            return _Query(self._existing)
+        return _Query([])
+
+    def add(self, row):
+        self.added.append(row)
+
+    def flush(self):
+        pass
+
+
+def test_parse_raw_curl_headers_usa_ultimo_bloco_da_cadeia_de_redirect():
+    stdout = (
+        "HTTP/1.1 301 Moved Permanently\r\nLocation: https://alvo/login\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Frame-Options: DENY\r\n\r\n"
+    )
+    parsed = _parse_raw_curl_headers(stdout)
+    assert parsed["status_code"] == 200
+    assert parsed["headers"]["X-Frame-Options"] == "DENY"
+    assert "Location" not in parsed["headers"]
+
+
+def test_materialize_http_probe_observations_curl_headers_casa_por_rota_logica(monkeypatch):
+    """Endpoint inventariado sem prefixo de diretório virtual; probe executado
+    com o prefixo — o match por rota lógica liga os dois (mesma correção do
+    snapshot de superfície)."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(
+        id=7462,
+        url="https://rbac141.anac.gov.br/api/Ciac/DownloadEspecificacao%3FidHistoricoProcesso%3D12266",
+        normalized_url="",
+        method="GET",
+        status_code=None,
+        content_type="",
+    )
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=999,
+        tool_name="curl-headers",
+        status="completed",
+        target="https://rbac141.anac.gov.br/RBAC141/api/Ciac/DownloadEspecificacao%3FidHistoricoProcesso%3D12266",
+        last_error=None,
+        execution_context="external",
+        item_metadata={},
+        result={
+            "stdout_full": (
+                "HTTP/1.1 302 Found\r\n"
+                "Content-Type: text/html; charset=utf-8\r\n"
+                "Location: /rbac141/ciac/pesquisar\r\n\r\n"
+            )
+        },
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["endpoint"] is endpoint
+    assert upserted[0]["status_code"] == 302
+    assert upserted[0]["metadata"]["response_headers"]["Location"] == "/rbac141/ciac/pesquisar"
+    assert upserted[0]["redirect_location"] == "/rbac141/ciac/pesquisar"
+
+
+def test_materialize_http_probe_observations_falha_terminal_de_rede(monkeypatch):
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7347, url="http://avanac.anac.gov.br", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=998,
+        tool_name="curl-headers",
+        status="failed",
+        target="http://avanac.anac.gov.br",
+        last_error="curl: (6) Could not resolve host: avanac.anac.gov.br",
+        execution_context="external",
+        item_metadata={},
+        result={"error": "could not resolve host"},
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["metadata"]["probe_terminal"] is True
+    assert "resolve" in upserted[0]["metadata"]["probe_error"]
+
+
+def test_quality_gap_drain_converte_gaps_em_work_items_da_fila_padrao():
+    endpoints = [
+        _Row(id=7480, url="https://rbac141.anac.gov.br/rbac141/ciac/pesquisar?AspxAutoDetectCookieSupport=1"),
+        _Row(id=7347, url="http://avanac.anac.gov.br"),
+    ]
+    db = _DB(endpoints=endpoints)
+    job = SimpleNamespace(
+        id=18,
+        state_data={"object_reference_endpoints": ["https://alvo/api/BasketItems/1"]},
+    )
+    quality = {
+        "gaps": [
+            {"area": "surface_endpoint_execution", "endpoint_ids": [7480]},
+            {"area": "surface_header_analysis", "endpoint_ids": [7347]},
+            {"area": "test_depth", "title": "Profundidade agressiva incompleta: p13_cross_identity_object_attribution_verified"},
+        ]
+    }
+
+    result = _schedule_quality_gap_drain_items(db, job, quality)
+
+    assert result["scheduled"] == 3
+    items = [row for row in db.added if row.__class__.__name__ == "ScanWorkItem"]
+    assert len(items) == 3
+    by_tool = {item.tool_name: item for item in items}
+    assert by_tool["httpx"].phase_id == "P09"
+    assert by_tool["httpx"].target.startswith("https://rbac141.anac.gov.br/rbac141/ciac/pesquisar")
+    assert by_tool["curl-headers"].phase_id == "P06"
+    assert by_tool["bl-test"].phase_id == "P13"
+    assert by_tool["bl-test"].target == "https://alvo/api/BasketItems/1"
+    for item in items:
+        meta = dict(item.item_metadata or {})
+        assert meta["quality_gap_drain"] is True
+        assert meta["engine"] == "quality_gap_drain"
+        assert item.status == "queued"
+
+
+def test_quality_gap_drain_dedup_nao_reenfileira_item_ja_executado():
+    endpoints = [_Row(id=7480, url="https://alvo/pesquisar?x=1")]
+    existing = [SimpleNamespace(id=1)]
+    db = _DB(endpoints=endpoints, existing_items=existing)
+    job = SimpleNamespace(id=18, state_data={})
+    quality = {"gaps": [{"area": "surface_endpoint_execution", "endpoint_ids": [7480]}]}
+
+    result = _schedule_quality_gap_drain_items(db, job, quality)
+
+    assert result["scheduled"] == 0
+    assert result["skipped"] == 1
+
+
+def test_quality_gap_drain_ignora_gaps_nao_drenaveis():
+    db = _DB()
+    job = SimpleNamespace(id=18, state_data={})
+    quality = {"gaps": [{"area": "execution_control_plane", "detail": "x"}]}
+
+    result = _schedule_quality_gap_drain_items(db, job, quality)
+
+    assert result == {"scheduled": 0, "skipped": 0}
+
+
+def test_materialize_http_probe_observations_broken_glass_impossible_state(monkeypatch):
+    """Broken glass por estado impossível (probe HTTP em porta não-HTTP) é
+    evidência terminal de aplicabilidade — vira probe_terminal, não pendência."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7350, url="http://commons.anac.gov.br:5060", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=997,
+        tool_name="httpx",
+        status="blocked",
+        target="http://commons.anac.gov.br:5060",
+        last_error="supervisor_broken_glass:impossible_state",
+        execution_context="external",
+        item_metadata={},
+        result={},
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["metadata"]["probe_terminal"] is True
+    assert "impossible_state" in upserted[0]["metadata"]["probe_error"]
+
+
+def test_materialize_http_probe_observations_tolera_execution_context_recovery(monkeypatch):
+    """Itens de recovery (execution_context="recovery-N") estão fora do
+    contrato de context_from_item — o probe é externo por definição e a
+    evidência terminal não pode se perder num ValueError (scan #18, item
+    bloqueado pelo supervisor com broken_glass:impossible_state)."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7350, url="http://commons.anac.gov.br:5060", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=26235,
+        tool_name="httpx",
+        status="blocked",
+        target="http://commons.anac.gov.br:5060",
+        last_error="supervisor_broken_glass:impossible_state",
+        execution_context="recovery-1",
+        item_metadata={},
+        result={},
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["execution_context"] == "external"
+    assert upserted[0]["metadata"]["probe_terminal"] is True
+
+
+def test_http_observations_curl_headers_raw_vira_evidencia_positiva():
+    """O fold de recon entende a saída crua do curl-headers: status+headers
+    viram observação HTTP positiva (sem isso o preflight dizia no_http_response
+    para URL que respondeu 302/200 com headers completos)."""
+    from app.services.scan_work_queue import _http_observations_from_result
+
+    target = "https://rbac141.anac.gov.br/rbac141/ciac/pesquisar?AspxAutoDetectCookieSupport=1"
+    item = SimpleNamespace(
+        tool_name="curl-headers",
+        item_metadata={},
+        result={"stdout_full": "HTTP/1.1 302 Found\r\nContent-Type: text/html\r\nLocation: /rbac141/ciac/pesquisar\r\n\r\n"},
+    )
+
+    observations = _http_observations_from_result(item, [target])
+
+    assert observations[target], "curl-headers com 302 deveria gerar observação"
+    assert observations[target][0]["status_code"] == 302
+    assert observations[target][0]["final_url"] == "/rbac141/ciac/pesquisar"

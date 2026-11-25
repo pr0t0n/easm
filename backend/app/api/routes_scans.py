@@ -9787,6 +9787,60 @@ def get_scan_flow_narrative(
     return build_scan_flow_narrative(db, job)
 
 
+@router.post("/scans/{scan_id}/quality-gap-drain")
+def drain_scan_quality_gaps(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Drena gaps de qualidade PELO FLUXO: converte cada gap drenável
+    (superfície/profundidade) em work items reais na fila padrão e reabre o
+    scan (se terminal) para o dispatcher executar. A rodada seguinte do
+    quality gate reavalia e fecha o gap com evidência materializada pelo
+    pipeline — nunca por escrita ad-hoc."""
+    from app.models.models import ScanJob
+    from app.services.scan_quality import build_scan_quality, _schedule_quality_gap_drain_items
+
+    query = db.query(ScanJob).filter(ScanJob.id == scan_id)
+    if not current_user.is_admin:
+        query = apply_company_scope(query, current_user, ScanJob)
+    job = query.first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan não encontrado")
+
+    quality = build_scan_quality(db, job)
+    result = _schedule_quality_gap_drain_items(db, job, quality)
+    scheduled = int(result.get("scheduled") or 0)
+    if scheduled > 0:
+        state = dict(job.state_data or {})
+        requests = list(state.get("quality_gap_drain_requests") or [])
+        requests.append({
+            "at": datetime.now().isoformat(),
+            "requested_by": int(current_user.id),
+            "scheduled": scheduled,
+            "skipped": int(result.get("skipped") or 0),
+        })
+        state["quality_gap_drain_requests"] = requests[-10:]
+        job.state_data = state
+        if str(job.status or "").lower() in _TERMINAL_SCAN_STATUSES:
+            # Reabre para o dispatcher executar os itens drenados; quando a
+            # fila secar, run_scan_quality_gate reavalia e refecha o scan.
+            job.status = "running"
+        db.commit()
+        from app.workers.tasks import dispatch_scan_work_items
+
+        dispatch_scan_work_items.delay(int(job.id))
+    else:
+        db.commit()
+    return {
+        "scan_id": int(job.id),
+        "status": job.status,
+        "scheduled": scheduled,
+        "skipped": int(result.get("skipped") or 0),
+        "drain_items": list(result.get("drain_items") or []),
+    }
+
+
 @router.get("/scans/{scan_id}/phase-breakdown")
 def get_phase_breakdown(
     scan_id: int,

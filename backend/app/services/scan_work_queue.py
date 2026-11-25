@@ -1538,6 +1538,37 @@ def _http_observations_from_result(item: ScanWorkItem, targets: list[str]) -> di
             }
             if observation not in observations[target]:
                 observations[target].append(observation)
+    # Fallback curl/curl-headers: a saída crua (`HTTP/1.1 302` + headers) não é
+    # JSON httpx e não casa por host nas linhas de texto. Sem este fallback o
+    # fold gravava no_http_response para URLs que responderam com headers
+    # completos — envenenando o preflight e fazendo o follow-up (httpx P09)
+    # pular por no_http_surface (scan #18, drenagem de gaps).
+    tool = str(getattr(item, "tool_name", "") or "").lower()
+    if tool in {"curl", "curl-headers"} and len(targets) == 1:
+        from app.services.execution_context_service import _parse_raw_curl_headers
+
+        raw_block = _parse_raw_curl_headers(str(result.get("stdout_full") or result.get("stdout_preview") or ""))
+        status_code = _coerce_int(raw_block.get("status_code"))
+        headers = dict(raw_block.get("headers") or {})
+        target = targets[0]
+        if status_code is not None and not observations.get(target):
+            parsed_url = urlparse(target if "://" in target else f"https://{target}")
+            scheme = (parsed_url.scheme or "https").lower()
+            port = parsed_url.port or (443 if scheme == "https" else 80)
+            observations[target].append({
+                "source": tool,
+                "url": target,
+                "final_url": str(headers.get("Location") or headers.get("location") or ""),
+                "scheme": scheme,
+                "port": port,
+                "status_code": int(status_code),
+                "title": "",
+                "content_type": str(headers.get("Content-Type") or headers.get("content-type") or "")[:160],
+                "webserver": str(headers.get("Server") or headers.get("server") or "")[:160],
+                "tech": [],
+                "cdn": False,
+                "cdn_name": "",
+            })
     return observations
 
 

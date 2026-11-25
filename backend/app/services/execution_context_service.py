@@ -657,3 +657,188 @@ def resolve_stale_pending_processor_checkpoints(db: Session, scan: ScanJob) -> l
         block_processor_checkpoint(db, row, reason=reason, operator_action=action)
         resolved.append({"processor": str(row.processor_name or ""), "reason": reason})
     return resolved
+
+
+# ── Materialização de probes HTTP (curl-headers/httpx/curl) ─────────────────
+# Pipeline nativo do gap "Rotas sem análise de headers": quando um work item
+# de probe HTTP termina, extrai status+headers do resultado e upserta
+# response_headers na EndpointObservation correspondente. Antes disto só o
+# api-skill-top20 materializava headers — probes P06/P09 executavam, gravavam
+# stdout e a evidência morria lá (scan #18: 58 rotas "sem headers" com probes
+# executados). Falha terminal de rede vira evidência negativa (probe_terminal),
+# não pendência.
+
+_HTTP_PROBE_TOOLS = {"curl-headers", "httpx", "curl"}
+_NETWORK_ERROR_TOKENS = (
+    "name or service not known", "could not resolve", "temporary failure in name resolution",
+    "timed out", "timeout", "connection refused", "no route to host", "network is unreachable",
+    "server disconnected", "connection reset",
+)
+
+
+def _parse_raw_curl_headers(stdout: str) -> dict[str, Any]:
+    """Extrai status + headers de uma saída crua `curl -I`/`-i` (possivelmente
+    com cadeia de redirects: usa o ÚLTIMO bloco HTTP da saída)."""
+    blocks: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.upper().startswith("HTTP/"):
+            parts = stripped.split(None, 2)
+            status = None
+            if len(parts) >= 2:
+                try:
+                    status = int(parts[1])
+                except ValueError:
+                    status = None
+            current = {"status_code": status, "headers": {}}
+            blocks.append(current)
+            continue
+        if current is None:
+            continue
+        if not stripped:
+            continue
+        if ":" in stripped:
+            key, _, value = stripped.partition(":")
+            current["headers"][key.strip()] = value.strip()
+    return blocks[-1] if blocks else {}
+
+
+def _http_probes_from_result(result: dict[str, Any], fallback_target: str) -> list[dict[str, Any]]:
+    probes: list[dict[str, Any]] = []
+    parsed = result.get("parsed_result") if isinstance(result.get("parsed_result"), dict) else result
+    for row in list(parsed.get("response_observations") or []):
+        if not isinstance(row, dict):
+            continue
+        url = str(row.get("url") or row.get("endpoint") or row.get("target") or "").strip()
+        if not url:
+            continue
+        probes.append({
+            "url": url,
+            "status_code": row.get("status_code") if row.get("status_code") is not None else row.get("http_status"),
+            "headers": dict(row.get("headers") or row.get("response_headers") or {}),
+        })
+    stdout = str(result.get("stdout_full") or result.get("stdout_preview") or "")
+    if stdout:
+        raw = _parse_raw_curl_headers(stdout)
+        if raw.get("status_code") is not None and fallback_target:
+            probes.append({"url": fallback_target, **raw})
+        else:
+            for line in stdout.splitlines():
+                line = line.strip()
+                if not (line.startswith("{") and line.endswith("}")):
+                    continue
+                try:
+                    import json as _json
+
+                    row = _json.loads(line)
+                except Exception:
+                    continue
+                url = str(row.get("url") or "").strip()
+                if not url:
+                    continue
+                header = row.get("header") if isinstance(row.get("header"), dict) else {}
+                probes.append({
+                    "url": url,
+                    "status_code": row.get("status_code") or row.get("status-code"),
+                    "headers": {str(k): str(v) for k, v in header.items()},
+                })
+    return probes
+
+
+def materialize_http_probe_observations(db: Session, scan: ScanJob, item: Any) -> int:
+    tool = str(getattr(item, "tool_name", "") or "").lower()
+    if tool not in _HTTP_PROBE_TOOLS:
+        return 0
+    from app.services.offensive_inventory_service import normalize_url
+    from app.services.surface_evidence_depth import _route_keys
+
+    result = dict(getattr(item, "result", None) or {})
+    target = str(getattr(item, "target", "") or "")
+    if target.startswith("__batch__"):
+        target = ""
+    try:
+        probe_context = context_from_item(item)
+    except ValueError:
+        # Itens de recovery carregam execution_context="recovery-N", fora do
+        # contrato de context_from_item — o probe foi externo por definição.
+        probe_context = "external"
+    probes = _http_probes_from_result(result, target)
+    terminal_status = str(getattr(item, "status", "") or "").lower()
+    error_text = " ".join(
+        str(value or "")
+        for value in (getattr(item, "last_error", None), result.get("error"), result.get("stderr_preview"))
+    ).lower()
+    network_terminal = any(token in error_text for token in _NETWORK_ERROR_TOKENS)
+    # Broken glass do supervisor por estado impossível (ex.: probe HTTP contra
+    # porta que não fala HTTP — commons:5060/SIP no scan #18) é evidência
+    # terminal de aplicabilidade, não pendência: registra probe_terminal.
+    impossible_terminal = terminal_status in {"blocked", "skipped"} and "impossible_state" in error_text
+    if not probes and not (
+        (terminal_status in {"failed", "timeout"} and network_terminal or impossible_terminal) and target
+    ):
+        return 0
+
+    by_key: dict[str, OffensiveEndpoint] = {}
+    endpoints = db.query(OffensiveEndpoint).filter(OffensiveEndpoint.scan_job_id == scan.id).all()
+    for endpoint in endpoints:
+        for key in (endpoint.url, endpoint.normalized_url, normalize_url(str(endpoint.url or ""))):
+            if key:
+                by_key.setdefault(str(key), endpoint)
+        for key in _route_keys(endpoint.url) | _route_keys(endpoint.normalized_url):
+            by_key.setdefault(key, endpoint)
+
+    def _match(url: str) -> OffensiveEndpoint | None:
+        endpoint = by_key.get(url) or by_key.get(normalize_url(url))
+        if endpoint is not None:
+            return endpoint
+        for key in _route_keys(url):
+            if key in by_key:
+                return by_key[key]
+        return None
+
+    materialized = 0
+    for probe in probes:
+        endpoint = _match(str(probe["url"]))
+        if endpoint is None:
+            continue
+        headers = dict(probe.get("headers") or {})
+        status_code = probe.get("status_code")
+        try:
+            status_code = int(status_code) if status_code is not None else None
+        except (TypeError, ValueError):
+            status_code = None
+        upsert_endpoint_observation(
+            db,
+            scan,
+            endpoint,
+            execution_context=probe_context,
+            source_tool=tool,
+            status_code=status_code,
+            content_type=str(headers.get("Content-Type") or headers.get("content-type") or ""),
+            redirect_location=str(headers.get("Location") or headers.get("location") or ""),
+            metadata={
+                "source": "http_probe_materialization",
+                "work_item_id": int(getattr(item, "id", 0) or 0),
+                "response_headers": headers,
+            },
+        )
+        materialized += 1
+    if not probes and target:
+        endpoint = _match(target)
+        if endpoint is not None:
+            upsert_endpoint_observation(
+                db,
+                scan,
+                endpoint,
+                execution_context=probe_context,
+                source_tool=tool,
+                metadata={
+                    "source": "http_probe_materialization",
+                    "work_item_id": int(getattr(item, "id", 0) or 0),
+                    "probe_terminal": True,
+                    "probe_error": error_text[:300],
+                },
+            )
+            materialized += 1
+    return materialized

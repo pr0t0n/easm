@@ -7774,6 +7774,19 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                     _recon_state_err,
                 )
 
+        # Materializa probes HTTP (curl-headers/httpx/curl) como observações de
+        # endpoint com response_headers — fecha pelo fluxo o gap "Rotas sem
+        # análise de headers" em vez de deixar a evidência morrer no stdout.
+        if job and item.status in ("completed", "done", "failed", "timeout", "blocked", "skipped"):
+            try:
+                from app.services.execution_context_service import (
+                    materialize_http_probe_observations as _materialize_http_probe,
+                )
+
+                _materialize_http_probe(db, job, item)
+            except Exception:
+                pass
+
         # ── Camada 2: Phase gate unblocking ──────────────────────────────────────
         # Progressive unlock: when a gate phase reaches terminal state for a target,
         # unblock all dependent phases for that target.
