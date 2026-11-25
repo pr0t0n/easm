@@ -1196,6 +1196,155 @@ function QualityPanel({ quality, scan }) {
   );
 }
 
+// ─── Linha de raciocínio do teste (modelo fase + cheiro) ─────────────────────
+function FlowNarrativePanel({ scan }) {
+  const [data, setData] = useState(null);
+
+  useEffect(() => {
+    if (!scan?.id) return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const { data } = await client.get(`/api/scans/${scan.id}/flow-narrative`, { _skipToast: true });
+        if (!cancelled) setData(data || null);
+      } catch { /* silencioso */ }
+    };
+    load();
+    const isLive = ["queued", "running", "retrying", "waiting_for_auth"].includes(scan.status);
+    const t = isLive ? setInterval(load, 8000) : null;
+    return () => { cancelled = true; if (t) clearInterval(t); };
+  }, [scan?.id, scan?.status]);
+
+  const phases = Array.isArray(data?.phases) ? data.phases : [];
+  const events = Array.isArray(data?.events) ? data.events : [];
+  const links = Array.isArray(data?.links) ? data.links : [];
+  const evolution = data?.evolution || {};
+  if (!phases.length && !events.length) return null;
+
+  const STATUS_COLOR = {
+    executed: "var(--sev-low-solid)",
+    partial: "var(--sev-medium-solid)",
+    running: "var(--brand-500)",
+    failed: "var(--sev-critical-solid)",
+    skipped: "var(--canvas-muted)",
+    pending: "var(--canvas-muted)",
+  };
+  const KIND_META = {
+    opportunity: { label: "cheiro", color: "var(--sev-info-solid)" },
+    evidence_requeue: { label: "requeue", color: "var(--brand-500)" },
+    broken_glass: { label: "broken glass", color: "var(--sev-critical-solid)" },
+    supervisor: { label: "supervisor", color: "var(--sev-high-solid)" },
+    redrain: { label: "redrenagem", color: "var(--sev-low-solid)" },
+    finding: { label: "achado", color: "var(--sev-medium-solid)" },
+  };
+  const LINK_LABEL = {
+    dependency_gate: "alimentou",
+    quality_gap_redrain: "redrenagem",
+    opportunity: "cheiro",
+  };
+  const fmtTime = (iso) => {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  };
+  const fmtDay = (iso) => {
+    if (!iso) return "";
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
+  };
+
+  // Janela global do scan para o Gantt
+  const starts = phases.map((p) => new Date(p.first_at).getTime()).filter((t) => !Number.isNaN(t));
+  const ends = phases.map((p) => new Date(p.last_at).getTime()).filter((t) => !Number.isNaN(t));
+  const t0 = starts.length ? Math.min(...starts) : 0;
+  const t1 = ends.length ? Math.max(...ends) : 0;
+  const span = Math.max(1, t1 - t0);
+  const pos = (iso) => {
+    const t = new Date(iso).getTime();
+    if (Number.isNaN(t) || !t0) return 0;
+    return Math.max(0, Math.min(100, ((t - t0) / span) * 100));
+  };
+
+  return (
+    <div style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "12px 13px", marginBottom: 14, background: "var(--surface)" }}>
+      <div style={{ fontSize: 12.5, fontWeight: 800, color: "var(--ink)", marginBottom: 3 }}>Linha de raciocínio do teste</div>
+      <div style={{ fontSize: 10.5, color: "var(--ink-muted)", marginBottom: 10, lineHeight: 1.4 }}>
+        Fases em paralelo convergindo evidência, cheiros disparando follow-ups, fila reabrindo com o que o teste aprendeu.
+      </div>
+
+      {/* Gantt de fases */}
+      <div style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: links.length || events.length ? 10 : 0 }}>
+        {phases.map((p) => {
+          const color = STATUS_COLOR[p.status] || "var(--canvas-muted)";
+          const left = pos(p.first_at);
+          const right = p.last_at ? pos(p.last_at) : left;
+          const width = Math.max(2, right - left);
+          return (
+            <div key={`flow-${p.phase_id}`} title={`${p.phase_id} ${p.name || ""} · ${p.items} itens (${p.completed} ok/${p.failed} falhas/${p.skipped} pulados)${p.top_tools?.length ? ` · ${p.top_tools.join(", ")}` : ""}${p.waiting_on?.length ? ` · aguardou ${p.waiting_on.map((w) => `${w.phase_id}×${w.items}`).join(", ")}` : ""}`}
+              style={{ display: "grid", gridTemplateColumns: "34px 1fr 58px", gap: 6, alignItems: "center" }}>
+              <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: "var(--ink)", background: "var(--surface-soft)", border: "1px solid var(--line)", borderRadius: 4, padding: "1px 3px", textAlign: "center" }}>{p.phase_id}</span>
+              <div style={{ position: "relative", height: 9, borderRadius: 99, background: "var(--canvas-muted)", overflow: "hidden" }}>
+                <div style={{ position: "absolute", left: `${left}%`, width: `${width}%`, top: 0, bottom: 0, background: color, borderRadius: 99 }} />
+              </div>
+              <span className="sk-mono" style={{ fontSize: 9.5, color: "var(--ink-soft)", textAlign: "right" }}>{fmtTime(p.first_at)}–{fmtTime(p.last_at)}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Integrações entre fases */}
+      {links.length > 0 && (
+        <div style={{ marginBottom: events.length ? 10 : 0 }}>
+          <div style={{ fontSize: 10.5, fontWeight: 800, color: "var(--ink-soft)", marginBottom: 5, textTransform: "uppercase", letterSpacing: "0.04em" }}>Integração entre fases</div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+            {links.map((link, idx) => (
+              <span key={`flow-link-${idx}`} title={link.detail || ""} className="sk-mono"
+                style={{ fontSize: 10, color: "var(--ink-muted)", border: "1px solid var(--line)", borderRadius: 6, padding: "2px 6px", background: "var(--surface-soft)" }}>
+                {link.from_phase} <span style={{ color: "var(--ink-soft)" }}>{LINK_LABEL[link.kind] || link.kind}</span> {link.to_phase} ×{link.items}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Eventos da linha de raciocínio */}
+      {events.length > 0 && (
+        <div style={{ marginBottom: 10 }}>
+          <div style={{ fontSize: 10.5, fontWeight: 800, color: "var(--ink-soft)", marginBottom: 5, textTransform: "uppercase", letterSpacing: "0.04em" }}>Como o teste pensou</div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 0, borderLeft: "2px solid var(--line)", marginLeft: 4, paddingLeft: 10 }}>
+            {events.map((event, idx) => {
+              const meta = KIND_META[event.kind] || { label: event.kind, color: "var(--ink-soft)" };
+              return (
+                <div key={`flow-event-${idx}`} style={{ position: "relative", padding: "4px 0", borderBottom: idx < events.length - 1 ? "1px solid var(--line-soft)" : "none" }}>
+                  <span style={{ position: "absolute", left: -15, top: 9, width: 8, height: 8, borderRadius: 99, background: meta.color, border: "1.5px solid var(--surface)" }} />
+                  <div style={{ fontSize: 11, color: "var(--ink)", lineHeight: 1.35 }}>
+                    <span className="sk-mono" style={{ color: "var(--ink-soft)", fontSize: 10 }}>{fmtDay(event.at)} {fmtTime(event.at)}</span>{" "}
+                    <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: meta.color, border: `1px solid ${meta.color}`, borderRadius: 4, padding: "0 4px" }}>{meta.label}</span>{" "}
+                    {event.phase_id && <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: "var(--ink)" }}>{event.phase_id}</span>}{" "}
+                    {event.link_phase_id && <span className="sk-mono" style={{ fontSize: 9.5, color: "var(--ink-soft)" }}>⇢ {event.link_phase_id}</span>}{" "}
+                    {event.title}
+                  </div>
+                  {event.detail && <div style={{ fontSize: 10, color: "var(--ink-muted)", lineHeight: 1.35, marginTop: 1 }}>{event.detail}</div>}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Evolução / aprendizado */}
+      {(evolution.evidence_requeued_items || evolution.redrained_items || evolution.opportunity_items || (evolution.learning?.samples || 0) > 0 || (evolution.supervisor_actions || []).length > 0) && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6, fontSize: 10.5, color: "var(--ink-muted)" }}>
+          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Requeues</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.evidence_requeued_items || 0}</strong></div>
+          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Redrenagens</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.redrained_items || 0}</strong></div>
+          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Cheiros</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.opportunity_items || 0}</strong></div>
+          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Aprendizado</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.learning?.samples || 0}{evolution.learning?.ema_precision_avg != null ? ` · ${(evolution.learning.ema_precision_avg * 100).toFixed(0)}%` : ""}</strong></div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Painel de detalhe lateral ────────────────────────────────────────────────
 function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenCaptureConsumed }) {
   const [phases, setPhases] = useState([]);
@@ -1325,6 +1474,7 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
 
         {/* fases */}
         <div style={{ flex: 1, overflowY: "auto", padding: "14px 20px" }}>
+          <FlowNarrativePanel scan={scan} />
           <QualityPanel quality={quality} scan={scan} />
           <ApiScanPanel scan={scan} />
           <BusinessAccessControlPanel quality={quality} scan={scan} />

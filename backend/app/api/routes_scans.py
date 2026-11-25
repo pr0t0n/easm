@@ -9766,6 +9766,27 @@ def _learning_base_count(db) -> int:
         return 0
 
 
+@router.get("/scans/{scan_id}/flow-narrative")
+def get_scan_flow_narrative(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Linha de raciocínio do scan (modelo fase + cheiro): janelas de atividade
+    por fase, eventos (cheiros, requeues, broken glass, redrenagens, achados),
+    integrações entre fases e evolução (aprendizado/supervisor)."""
+    from app.models.models import ScanJob
+    from app.services.scan_flow_narrative import build_scan_flow_narrative
+
+    query = db.query(ScanJob).filter(ScanJob.id == scan_id)
+    if not current_user.is_admin:
+        query = apply_company_scope(query, current_user, ScanJob)
+    job = query.first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan não encontrado")
+    return build_scan_flow_narrative(db, job)
+
+
 @router.get("/scans/{scan_id}/phase-breakdown")
 def get_phase_breakdown(
     scan_id: int,
