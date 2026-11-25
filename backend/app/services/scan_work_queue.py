@@ -1547,7 +1547,7 @@ def _http_observations_from_result(item: ScanWorkItem, targets: list[str]) -> di
     if tool in {"curl", "curl-headers"} and len(targets) == 1:
         from app.services.execution_context_service import _parse_raw_curl_headers
 
-        raw_block = _parse_raw_curl_headers(str(result.get("stdout_full") or result.get("stdout_preview") or ""))
+        raw_block = _parse_raw_curl_headers(str(result.get("stdout_full") or result.get("stdout_preview") or result.get("stdout") or ""))
         status_code = _coerce_int(raw_block.get("status_code"))
         headers = dict(raw_block.get("headers") or {})
         target = targets[0]

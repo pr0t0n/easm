@@ -367,3 +367,69 @@ def test_backfill_http_probe_observations_rematerializa_itens_historicos(monkeyp
     assert summary["items_materialized"] == 1
     assert upserted and upserted[0]["endpoint"] is endpoint
     assert upserted[0]["status_code"] == 301
+
+
+def test_materialize_http_probe_observations_le_stdout_cru_mcp_kali(monkeypatch):
+    """Resultado do runner MCP→Kali guarda a saída em `stdout` cru (sem
+    stdout_preview/stdout_full) — a evidência não pode morrer por chave
+    desconhecida (scan #18: probes completed com 302/200 invisíveis)."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7356, url="https://avanac.anac.gov.br", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=26289,
+        tool_name="curl-headers",
+        status="completed",
+        target="https://avanac.anac.gov.br",
+        last_error=None,
+        execution_context="external",
+        item_metadata={},
+        result={
+            "return_code": 0,
+            "status": "executed",
+            "execution_path": "mcp_to_kali_async",
+            "stdout": "HTTP/1.1 302 Found\r\nCache-Control: private\r\nLocation: /avanac?AspxAutoDetectCookieSupport=1\r\n\r\n",
+            "stderr": "",
+        },
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["status_code"] == 302
+    assert upserted[0]["redirect_location"] == "/avanac?AspxAutoDetectCookieSupport=1"
+
+
+def test_materialize_http_probe_observations_falha_tls_eof_e_terminal(monkeypatch):
+    """SSL_read unexpected eof (edge/WAF derrubando o probe) é falha terminal
+    de rede/TLS — vira probe_terminal, não pendência eterna."""
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7366, url="https://educator.anac.gov.br/TSPD/abc?type=5", normalized_url="", method="GET", status_code=None, content_type="")
+    upserted = []
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+    item = SimpleNamespace(
+        id=26218,
+        tool_name="curl-headers",
+        status="failed",
+        target="https://educator.anac.gov.br/TSPD/abc?type=5",
+        last_error="curl: (56) OpenSSL SSL_read: error:0A000126:SSL routines::unexpected eof while reading",
+        execution_context="external",
+        item_metadata={},
+        result={},
+    )
+
+    count = materialize_http_probe_observations(_DB(endpoints=[endpoint]), SimpleNamespace(id=18), item)
+
+    assert count == 1
+    assert upserted[0]["metadata"]["probe_terminal"] is True

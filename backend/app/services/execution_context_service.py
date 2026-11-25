@@ -672,7 +672,7 @@ _HTTP_PROBE_TOOLS = {"curl-headers", "httpx", "curl"}
 _NETWORK_ERROR_TOKENS = (
     "name or service not known", "could not resolve", "temporary failure in name resolution",
     "timed out", "timeout", "connection refused", "no route to host", "network is unreachable",
-    "server disconnected", "connection reset",
+    "server disconnected", "connection reset", "unexpected eof", "ssl_read", "failed to connect",
 )
 
 
@@ -718,7 +718,7 @@ def _http_probes_from_result(result: dict[str, Any], fallback_target: str) -> li
             "status_code": row.get("status_code") if row.get("status_code") is not None else row.get("http_status"),
             "headers": dict(row.get("headers") or row.get("response_headers") or {}),
         })
-    stdout = str(result.get("stdout_full") or result.get("stdout_preview") or "")
+    stdout = str(result.get("stdout_full") or result.get("stdout_preview") or result.get("stdout") or "")
     if stdout:
         raw = _parse_raw_curl_headers(stdout)
         if raw.get("status_code") is not None and fallback_target:
@@ -767,7 +767,7 @@ def materialize_http_probe_observations(db: Session, scan: ScanJob, item: Any) -
     terminal_status = str(getattr(item, "status", "") or "").lower()
     error_text = " ".join(
         str(value or "")
-        for value in (getattr(item, "last_error", None), result.get("error"), result.get("stderr_preview"))
+        for value in (getattr(item, "last_error", None), result.get("error"), result.get("stderr_preview"), result.get("stderr"))
     ).lower()
     network_terminal = any(token in error_text for token in _NETWORK_ERROR_TOKENS)
     # Broken glass do supervisor por estado impossível (ex.: probe HTTP contra
