@@ -1333,11 +1333,12 @@ function FlowNarrativePanel({ scan }) {
       )}
 
       {/* Evolução / aprendizado */}
-      {(evolution.evidence_requeued_items || evolution.redrained_items || evolution.opportunity_items || (evolution.learning?.samples || 0) > 0 || (evolution.supervisor_actions || []).length > 0) && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6, fontSize: 10.5, color: "var(--ink-muted)" }}>
+      {(evolution.evidence_requeued_items || evolution.redrained_items || evolution.opportunity_items || (evolution.endpoint_followups?.scheduled_items || 0) > 0 || (evolution.learning?.samples || 0) > 0 || (evolution.supervisor_actions || []).length > 0) && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 6, fontSize: 10.5, color: "var(--ink-muted)" }}>
           <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Requeues</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.evidence_requeued_items || 0}</strong></div>
           <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Redrenagens</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.redrained_items || 0}</strong></div>
           <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Cheiros</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.opportunity_items || 0}</strong></div>
+          <div title={evolution.endpoint_followups?.last_endpoint ? `Último: ${evolution.endpoint_followups.last_endpoint}` : "Endpoints descobertos enfileirados para teste na hora (P09 execução + P06 headers)"}><span style={{ display: "block", color: "var(--ink-soft)" }}>Endpoints→fila</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.endpoint_followups?.endpoints || 0} · {evolution.endpoint_followups?.scheduled_items || 0}</strong></div>
           <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Aprendizado</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.learning?.samples || 0}{evolution.learning?.ema_precision_avg != null ? ` · ${(evolution.learning.ema_precision_avg * 100).toFixed(0)}%` : ""}</strong></div>
         </div>
       )}

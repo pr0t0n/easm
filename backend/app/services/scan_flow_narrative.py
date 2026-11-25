@@ -219,11 +219,18 @@ def _collect_evolution(items: list[Any], state: dict[str, Any]) -> dict[str, Any
     requeues = sum(int(entry.get("count") or 0) for entry in list(state.get("evidence_requeues") or []))
     redrained = sum(1 for item in items if dict(dict(getattr(item, "item_metadata", None) or {}).get("post_scan_redrain") or {}))
     opportunities = sum(1 for item in items if dict(dict(getattr(item, "item_metadata", None) or {}).get("opportunity") or {}))
+    followups = dict(state.get("endpoint_followups") or {})
     return {
         "supervisor_actions": [{"action": action, "count": n} for action, n in actions.most_common(6)],
         "evidence_requeued_items": requeues,
         "redrained_items": redrained,
         "opportunity_items": opportunities,
+        "endpoint_followups": {
+            "endpoints": int(followups.get("endpoints") or 0),
+            "scheduled_items": int(followups.get("scheduled_items") or 0),
+            "last_endpoint": str(followups.get("last_endpoint") or ""),
+            "last_at": str(followups.get("last_at") or ""),
+        },
         "learning": {
             "samples": len(learning),
             "by_dimension": [{"dimension": dim, "samples": n} for dim, n in by_dimension.most_common(6)],

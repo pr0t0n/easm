@@ -49,6 +49,13 @@ _COVERAGE_STATUS_RANK = {
     "confirmed": 7,
 }
 
+# Endpoint novo descoberto -> fila padrão na hora (fase + cheiro): execução
+# (P09/httpx) e análise de headers (P06/curl-headers). Sem isso a descoberta
+# parava no inventário e só o quality gate reagia no fim do scan — o gap
+# "Endpoints descobertos sem atividade executada" nascia aí.
+_ENDPOINT_FOLLOWUP_PROBES = (("P09", "httpx"), ("P06", "curl-headers"))
+_TERMINAL_SCAN_STATUSES = {"completed", "completed_with_gaps", "failed", "cancelled", "canceled"}
+
 
 _JS_RE = re.compile(r"\.(?:js|mjs|cjs)(?:\?|$)", re.I)
 _PATH_PARAM_RE = re.compile(r"/(?:[^/?#&=]+/)*(?:[^/?#&=]*?(?:id|uuid|guid|user|account|basket|order)[^/?#&=]*)(?:/|$)", re.I)
@@ -314,6 +321,7 @@ class OffensiveInventoryService:
             )
             .first()
         )
+        created = endpoint is None
         if endpoint is None:
             endpoint = OffensiveEndpoint(
                 scan_job_id=self.scan.id,
@@ -343,6 +351,8 @@ class OffensiveInventoryService:
         self.db.add(endpoint)
         self.db.flush()
         self._sync_state_endpoint(url)
+        if created:
+            self._schedule_endpoint_followups(endpoint)
         for name, value in parse_qsl(urlparse(url).query, keep_blank_values=True):
             self.upsert_parameter(endpoint, name, location="query", sample_value=value, source_tool=source_tool)
         return endpoint
@@ -384,6 +394,118 @@ class OffensiveInventoryService:
         self.db.add(param)
         self.db.flush()
         return param
+
+    def _schedule_endpoint_followups(self, endpoint: OffensiveEndpoint) -> int:
+        """Endpoint recém-descoberto entra na fila padrão na hora: P09/httpx
+        (execução) e P06/curl-headers (análise de headers), marcados como
+        opportunity para a narrativa mostrar o cheiro. Dedup por qualquer
+        status (a constraint uq_scan_work_items_scan_phase_tool_target proíbe
+        duplicata); scan terminal não recebe fila nova (a drenagem de gaps do
+        operador cuida desse caso reabrindo o scan)."""
+        if str(getattr(self.scan, "status", "") or "").lower() in _TERMINAL_SCAN_STATUSES:
+            return 0
+        target = str(endpoint.url or "")[:500]
+        if not target:
+            return 0
+        from app.models.models import ScanWorkItem
+        from app.services.work_item_contract import build_scan_work_item
+
+        try:
+            from app.services.scan_work_queue import (
+                PHASE_PRIORITY,
+                _tool_profile,
+                apply_phase_tool_metadata,
+                resource_class_for_tool,
+            )
+        except Exception:  # noqa: BLE001 — follow-up nunca quebra o inventário
+            return 0
+        scheduled = 0
+        for phase_id, tool_name in _ENDPOINT_FOLLOWUP_PROBES:
+            exists = (
+                self.db.query(ScanWorkItem.id)
+                .filter(
+                    ScanWorkItem.scan_job_id == self.scan.id,
+                    ScanWorkItem.execution_context == "external",
+                    ScanWorkItem.phase_id == phase_id,
+                    ScanWorkItem.tool_name == tool_name,
+                    ScanWorkItem.target == target,
+                )
+                .first()
+            )
+            if exists:
+                continue
+            meta = apply_phase_tool_metadata({
+                "source": "endpoint_discovery",
+                "engine": "endpoint_followup",
+                "endpoint_id": int(endpoint.id or 0),
+                "execution_target": str(endpoint.url or ""),
+                "opportunity": {
+                    "rule_id": "endpoint_discovery",
+                    "note": f"Endpoint {target[:120]} descoberto — execução + análise de headers enfileiradas na hora",
+                },
+            }, phase_id, tool_name, source="endpoint_discovery")
+            self.db.add(build_scan_work_item(
+                scan_job_id=self.scan.id,
+                execution_context="external",
+                phase_id=phase_id,
+                target=target,
+                tool_name=tool_name,
+                profile=_tool_profile(tool_name)[:120],
+                resource_class=resource_class_for_tool(tool_name),
+                priority=max(1, int(PHASE_PRIORITY.get(phase_id, 100)) - 1),
+                status="queued",
+                attempts=0,
+                max_attempts=2,
+                item_metadata=meta,
+                created_at=datetime.now(),
+                updated_at=datetime.now(),
+            ))
+            scheduled += 1
+        if scheduled:
+            self.db.flush()
+            self._record_endpoint_followup(endpoint, target, scheduled)
+        return scheduled
+
+    def _record_endpoint_followup(self, endpoint: OffensiveEndpoint, target: str, scheduled: int) -> None:
+        """Indicadores da operação endpoint→fila: log do scan, evento de
+        tracing e contador em state_data (o painel lê endpoint_followups)."""
+        try:
+            from app.models.models import AgentTraceEvent, ScanLog
+
+            self.db.add(ScanLog(
+                scan_job_id=self.scan.id,
+                source="endpoint-followup",
+                level="INFO",
+                message=(
+                    f"endpoint_followup: endpoint novo enfileirado na hora — {target[:120]} "
+                    f"(+{scheduled} itens: P09/httpx, P06/curl-headers)"
+                )[:2000],
+            ))
+            self.db.add(AgentTraceEvent(
+                scan_id=self.scan.id,
+                event_type="endpoint_followup_scheduled",
+                from_node="offensive_inventory",
+                to_node="work_queue",
+                tool_name="httpx+curl-headers",
+                status="ok",
+                payload={
+                    "endpoint_id": int(endpoint.id or 0),
+                    "endpoint_url": target[:200],
+                    "scheduled": scheduled,
+                },
+            ))
+            state = dict(getattr(self.scan, "state_data", None) or {})
+            counters = dict(state.get("endpoint_followups") or {})
+            counters["scheduled_items"] = int(counters.get("scheduled_items") or 0) + scheduled
+            counters["endpoints"] = int(counters.get("endpoints") or 0) + 1
+            counters["last_at"] = datetime.now().isoformat()
+            counters["last_endpoint"] = target[:200]
+            state["endpoint_followups"] = counters
+            self.scan.state_data = state
+            self.db.add(self.scan)
+            self.db.flush()
+        except Exception:  # noqa: BLE001 — indicador nunca quebra o follow-up
+            pass
 
     def upsert_js_asset(
         self,

@@ -433,3 +433,42 @@ def test_materialize_http_probe_observations_falha_tls_eof_e_terminal(monkeypatc
 
     assert count == 1
     assert upserted[0]["metadata"]["probe_terminal"] is True
+
+
+def test_endpoint_descoberto_entra_na_fila_na_hora():
+    """A descoberta (crawler/JS/fuzzer) não pode parar no inventário: endpoint
+    novo vira work item P09/httpx + P06/curl-headers na hora, marcado como
+    cheiro (opportunity) — o gap 'endpoint sem atividade' deixa de nascer."""
+    from app.services.offensive_inventory_service import OffensiveInventoryService
+
+    svc = OffensiveInventoryService.__new__(OffensiveInventoryService)
+    svc.db = _DB()
+    svc.scan = SimpleNamespace(id=20, status="running")
+    endpoint = SimpleNamespace(id=7514, url="https://example.com/s.js")
+
+    scheduled = svc._schedule_endpoint_followups(endpoint)
+
+    assert scheduled == 2
+    items = [row for row in svc.db.added if row.__class__.__name__ == "ScanWorkItem"]
+    by_phase = {item.phase_id: item for item in items}
+    assert by_phase["P09"].tool_name == "httpx"
+    assert by_phase["P09"].target == "https://example.com/s.js"
+    assert by_phase["P06"].tool_name == "curl-headers"
+    meta = dict(by_phase["P06"].item_metadata or {})
+    assert meta["engine"] == "endpoint_followup"
+    assert meta["opportunity"]["rule_id"] == "endpoint_discovery"
+    assert meta["endpoint_id"] == 7514
+
+
+def test_endpoint_followup_dedup_qualquer_status_e_scan_terminal():
+    from app.services.offensive_inventory_service import OffensiveInventoryService
+
+    svc = OffensiveInventoryService.__new__(OffensiveInventoryService)
+    svc.db = _DB(existing_items=[SimpleNamespace(id=5)])
+    svc.scan = SimpleNamespace(id=20, status="running")
+    assert svc._schedule_endpoint_followups(SimpleNamespace(id=1, url="https://example.com")) == 0
+
+    svc.db = _DB()
+    svc.scan = SimpleNamespace(id=20, status="completed_with_gaps")
+    assert svc._schedule_endpoint_followups(SimpleNamespace(id=2, url="https://example.com")) == 0
+    assert not svc.db.added
