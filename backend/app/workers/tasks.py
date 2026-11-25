@@ -5275,6 +5275,14 @@ def dispatch_scan_work_items(
                 )[:2000],
             ))
             db.commit()
+            # O caminho broken-glass também finaliza o scan: sem o sweep, todos
+            # os candidates/hypothesis órfãos ficam sem adjudicação (scan #18:
+            # 61 findings candidate nunca processados por causa desta falha).
+            try:
+                from app.workers.tasks import sweep_orphan_candidates
+                sweep_orphan_candidates.apply_async(args=[int(scan_id)], countdown=30)
+            except Exception:
+                pass
             return {"claimed": len(item_ids), "status": "completed_with_gaps", "broken_glass_gaps": int(supervisor_blocked)}
 
         counts = work_queue_counts(db, scan_id)
@@ -6850,6 +6858,17 @@ def execute_scan_work_item(item_id: int):
                     "latest": summary,
                 }
                 job.state_data = state
+                if _norm_item_tool == "api-skill-top20" and terminal == "completed":
+                    # Materializa as observações como EndpointObservation do
+                    # inventário (headers/status por rota) — sem isso o painel
+                    # de superfície acusava rotas sem análise de headers mesmo
+                    # com o catálogo drenado (scan #18).
+                    try:
+                        from app.services.execution_context_service import materialize_api_skill_endpoint_observations
+
+                        materialize_api_skill_endpoint_observations(db, job, _parsed_result)
+                    except Exception:
+                        pass
                 db.add(ScanLog(
                     scan_job_id=item.scan_job_id,
                     source="api-scan",
@@ -9107,13 +9126,26 @@ def sweep_orphan_candidates(self, scan_id: int) -> dict[str, Any]:
                 )
                 if has_adjudication:
                     # Tem adjudicação antiga mas ainda candidate: retry de wire
-                    # bloqueado pós-scan antes de re-adjudicar.
+                    # bloqueado pós-scan; se não havia wire a recuperar, RE-adjudica
+                    # com force — a adjudicação anterior pode ter abortado após o
+                    # consumo do wire (scan #18: 22 findings com wire completed e
+                    # nenhum ciclo novo). O dossier_hash idempotente evita trabalho
+                    # redundante quando nada mudou.
+                    retried = False
                     try:
                         from app.services.finding_adjudication import retry_blocked_post_scan_wire
                         if retry_blocked_post_scan_wire(db, job, finding):
                             wires += 1
+                            retried = True
                     except Exception:
                         pass
+                    if retried:
+                        continue
+                    from app.services.finding_adjudication import adjudicate_finding as _adj_force
+                    result = _adj_force(db, job, finding, force=True)
+                    adjudicated += 1
+                    if result.get("wires"):
+                        wires += len(result["wires"])
                     continue
                 from app.services.finding_adjudication import adjudicate_finding
                 try:

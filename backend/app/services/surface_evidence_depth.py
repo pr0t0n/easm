@@ -66,7 +66,9 @@ def build_surface_evidence_snapshot(
         parsed = result.get("parsed_result") if isinstance(result.get("parsed_result"), dict) else result
         for row in list(parsed.get("response_observations") or []):
             if isinstance(row, dict):
-                executed_keys.update(_target_keys(row.get("url") or row.get("target")))
+                # O runner api-skill-top20 grava a URL na chave "endpoint";
+                # aceitar as duas formas para a atividade não ficar invisível.
+                executed_keys.update(_target_keys(row.get("url") or row.get("endpoint") or row.get("target")))
         for value in list(metadata.get("surface_ids") or []):
             analyzed_keys.add(str(value))
     endpoint_activity = {

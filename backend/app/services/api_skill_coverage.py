@@ -97,11 +97,24 @@ def build_api_skill_coverage_snapshot(
         if parsed_finding_count is None:
             row_findings = sum(skill_result_findings.values())
         findings_by_skill.update(skill_result_findings)
-        if skill_id and status in TERMINAL_SUCCESS_STATUSES:
-            completed_ids.add(skill_id)
-            if mcp_used:
-                completed_mcp_ids.add(skill_id)
-            if row_findings and not skill_result_findings:
+        if status in TERMINAL_SUCCESS_STATUSES:
+            # O catálogo roda TODAS as skills por item (skill_results) — a
+            # conclusão é por skill do resultado, não só pela skill "primária"
+            # do item. Sem isso, um run completo do api-skill-top20 marcava 1
+            # de 27 skills como executadas (scan #18: catálogo "incompleto"
+            # mesmo com o catálogo drenado).
+            completed_skill_ids_row: set[str] = {skill_id} if skill_id else set()
+            skill_result_mcp: dict[str, bool] = {}
+            for skill_result in skill_results:
+                result_skill = str(skill_result.get("skill_id") or "")
+                if result_skill.startswith("skill.api."):
+                    completed_skill_ids_row.add(result_skill)
+                    skill_result_mcp[result_skill] = bool(skill_result.get("mcp_used"))
+            for completed_skill in completed_skill_ids_row:
+                completed_ids.add(completed_skill)
+                if mcp_used or skill_result_mcp.get(completed_skill):
+                    completed_mcp_ids.add(completed_skill)
+            if skill_id and row_findings and not skill_result_findings:
                 findings_by_skill[skill_id] += row_findings
         rows.append({
             "work_item_id": getattr(item, "id", None),
@@ -126,8 +139,8 @@ def build_api_skill_coverage_snapshot(
     swagger_rows = _swagger_rows(swagger_endpoints)
     swagger_method_keys = {row["method_key"] for row in swagger_rows}
     swagger_path_keys = {row["path_key"] for row in swagger_rows}
-    observed_method_keys = {_endpoint_key(obs.get("method"), obs.get("url"), method_sensitive=True) for obs in response_observations}
-    observed_path_keys = {_endpoint_key(obs.get("method"), obs.get("url"), method_sensitive=False) for obs in response_observations}
+    observed_method_keys = {_endpoint_key(obs.get("method"), obs.get("url") or obs.get("endpoint"), method_sensitive=True) for obs in response_observations}
+    observed_path_keys = {_endpoint_key(obs.get("method"), obs.get("url") or obs.get("endpoint"), method_sensitive=False) for obs in response_observations}
     observed_method_keys.discard(None)
     observed_path_keys.discard(None)
     method_gaps = [

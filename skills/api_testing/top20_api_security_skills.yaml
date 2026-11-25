@@ -6,6 +6,15 @@ execution_model: requests_safe_api_probe
 default_limits:
   timeout_seconds: 10
   mutating_requests_require_allow_mutations: true
+  # Cap de endpoints por skill (0 = ilimitado). Evita que 27 skills x 200+
+  # endpoints virem horas de sondagem sequencial contra egress lento; o gap de
+  # cobertura fica registrado como endpoint_limit_reached no resultado por skill.
+  max_endpoints_per_skill: 60
+  # Orçamento de tempo do catálogo inteiro (segundos). Skills que não couberem
+  # são registradas como skipped com blocked_reason=time_budget_exhausted.
+  # Sobrescrevível por API_TOP20_TIME_BUDGET_SECONDS. Precisa ficar abaixo do
+  # read timeout do cliente MCP (1800s) para o resultado chegar na 1a tentativa.
+  time_budget_seconds: 1500
 skills:
   - id: skill.api.bola_idor
     priority: 1

@@ -57,6 +57,52 @@ tool_aliases: dict[str, str] = {}
 _kali_catalog_refreshed_monotonic = 0.0
 _KALI_CATALOG_MAX_AGE_SECONDS = max(5, int(os.getenv("KALI_CATALOG_MAX_AGE_SECONDS", "30")))
 
+# Registro assíncrono de jobs backend-locais (api-skill-top20). O submit
+# devolve dispatch_task_id imediatamente e o runner executa em background —
+# antes o /mcp/submit aguardava o catálogo inteiro dentro da chamada e o
+# cliente estourava o timeout de 30s (submit_failed:ReadTimeout), o que
+# queimava as gerações de recovery do supervisor até o broken glass.
+_LOCAL_JOBS: dict[str, dict[str, Any]] = {}
+_LOCAL_JOBS_MAX = 200
+
+
+def _local_job_register() -> str:
+    job_id = f"local_{uuid.uuid4().hex[:16]}"
+    _LOCAL_JOBS[job_id] = {
+        "status": "running",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "heartbeat_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    # Evita crescimento ilimitado: remove os terminais mais antigos primeiro.
+    if len(_LOCAL_JOBS) > _LOCAL_JOBS_MAX:
+        terminal_first = sorted(
+            _LOCAL_JOBS.items(),
+            key=lambda kv: (kv[1].get("status") not in TERMINAL_STATES, kv[1].get("created_at") or ""),
+        )
+        for old_id, _ in terminal_first[: max(1, len(_LOCAL_JOBS) - _LOCAL_JOBS_MAX)]:
+            _LOCAL_JOBS.pop(old_id, None)
+    return job_id
+
+
+async def _run_api_top20_job(job_id: str, parameters: dict[str, Any]) -> None:
+    job = _LOCAL_JOBS[job_id]
+    try:
+        raw = await _run_backend_api_top20(parameters)
+        raw.setdefault("profile", "api-skill-top20")
+        raw.setdefault("tool", "api-skill-top20")
+        raw.setdefault("execution_path", "mcp_to_backend_api_skill")
+        raw.setdefault("mcp_used", True)
+        status = str(raw.get("status") or "success").lower()
+        job["status"] = "done" if status in {"success", "done", "completed"} else ("skipped" if status in {"skipped", "blocked"} else "failed")
+        if status in {"skipped", "blocked"}:
+            job["error"] = str(raw.get("error") or "blocked_precondition")[:500]
+        job["result"] = raw
+    except Exception as exc:  # noqa: BLE001
+        job["status"] = "failed"
+        job["error"] = f"{type(exc).__name__}: {exc}"[:500]
+        job["result"] = {"status": "failed", "error": job["error"], "exit_code": 1}
+    job["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
 
 # ---------------------------------------------------------------------------
 # GUARDRAIL — deny-list espelhada de backend/app/services/guardrail_policy.py.
@@ -478,10 +524,17 @@ async def _run_backend_api_top20(parameters: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail="Backend not available")
     skill_context = dict(parameters.get("skill_context") or {})
     skill_contract = dict(skill_context.get("skill_contract") or {})
+    # O filtro do runner casa com ids do catálogo (skill.api.*). O skill_id
+    # genérico da fase (ex.: skill.family.api_security) NÃO é filtro válido —
+    # repassá-lo zerava o catálogo (skills_total=0 com 211 endpoints, scan #18).
+    api_skill_id = str(skill_contract.get("api_skill_id") or "").strip()
+    if not api_skill_id:
+        ctx_skill = str(skill_context.get("skill_id") or "").strip()
+        api_skill_id = ctx_skill if ctx_skill.startswith("skill.api.") else ""
     payload = {
         "scan_id": parameters.get("scan_id"),
         "target": parameters.get("original_target") or parameters.get("target"),
-        "api_skill_id": skill_contract.get("api_skill_id") or skill_context.get("skill_id"),
+        "api_skill_id": api_skill_id or None,
     }
     last_exc: Exception | None = None
     response: httpx.Response | None = None
@@ -645,18 +698,31 @@ async def submit_mcp_contract(request: MCPExecutionRequest) -> dict[str, Any]:
             contract.update(status="blocked", error="expected_evidence_required")
             return contract
         if str(request.tool_name or "").strip().lower() == "api-skill-top20":
-            raw = await _run_backend_api_top20(
-                {
-                    "target": request.target,
-                    "scan_id": request.arguments.get("scan_id"),
-                    "skill_context": {
-                        "skill_id": request.skill_id,
-                        "skill_contract": dict(request.arguments.get("skill_contract") or {}),
+            # Execução assíncrona: o catálogo inteiro de skills API leva bem
+            # mais que o timeout de 30s do submit no cliente, então devolvemos
+            # o dispatch_task_id na hora e o runner roda em background. O
+            # poller do backend acompanha via /mcp/jobs/{job_id}(/result).
+            job_id = _local_job_register()
+            asyncio.create_task(
+                _run_api_top20_job(
+                    job_id,
+                    {
+                        "target": request.target,
+                        "scan_id": request.arguments.get("scan_id"),
+                        "skill_context": {
+                            "skill_id": request.skill_id,
+                            "skill_contract": dict(request.arguments.get("skill_contract") or {}),
+                        },
                     },
-                }
+                )
             )
-            contract.update(raw)
-            contract.update(status=raw.get("status") or "success", profile="api-skill-top20")
+            contract.update(
+                status="submitted",
+                profile="api-skill-top20",
+                dispatch_task_id=job_id,
+                kali_job_id=job_id,
+                execution_path="mcp_to_backend_api_skill_async",
+            )
             return contract
         if kali_client is None:
             contract.update(status="blocked", error="kali_runner_not_available")
@@ -688,6 +754,12 @@ async def submit_mcp_contract(request: MCPExecutionRequest) -> dict[str, Any]:
 
 @app.get("/mcp/jobs/{job_id}")
 async def mcp_job_status(job_id: str) -> dict[str, Any]:
+    if job_id in _LOCAL_JOBS:
+        job = _LOCAL_JOBS[job_id]
+        payload = {k: v for k, v in job.items() if k != "result"}
+        payload.setdefault("kali_job_id", job_id)
+        payload["mcp_status"] = "terminal" if payload.get("status") in TERMINAL_STATES else "running"
+        return payload
     if kali_client is None:
         raise HTTPException(status_code=503, detail="Kali runner not available")
     try:
@@ -705,6 +777,29 @@ async def mcp_job_status(job_id: str) -> dict[str, Any]:
 
 @app.get("/mcp/jobs/{job_id}/result")
 async def mcp_job_result(job_id: str) -> dict[str, Any]:
+    if job_id in _LOCAL_JOBS:
+        job = _LOCAL_JOBS[job_id]
+        result = dict(job.get("result") or {})
+        if job.get("status") not in TERMINAL_STATES:
+            raise HTTPException(status_code=409, detail=f"job_not_terminal:{job.get('status')}")
+        result.setdefault("dispatch_task_id", job_id)
+        result.setdefault("kali_job_id", job_id)
+        result.setdefault("execution_path", "mcp_to_backend_api_skill")
+        result.setdefault("mcp_used", True)
+        result["envelope"] = build_envelope(
+            tool="api-skill-top20",
+            target=str(result.get("target") or ""),
+            status=result.get("status") or "unknown",
+            return_code=result.get("exit_code") if isinstance(result.get("exit_code"), int) else 0,
+            stdout=json.dumps(result, default=str)[:50_000],
+            stderr=str(result.get("error") or ""),
+            parsed=result.get("parsed") or result.get("skill_results"),
+            command="api-skill-top20",
+            workdir="",
+            duration_seconds=result.get("duration_seconds"),
+            job_id=job_id,
+        )
+        return result
     if kali_client is None:
         raise HTTPException(status_code=503, detail="Kali runner not available")
     try:

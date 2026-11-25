@@ -87,6 +87,31 @@ def resolve_validation_execution_context(
         tool_name = str(getattr(item, "tool_name", None) or getattr(wire, "tool_name", None) or "").lower().strip()
         parameter_location = "response_header" if tool_name in {"nuclei-headers", "curl-headers", "shcheck"} else ("body" if expected_method in MUTATING_METHODS else "query")
     requested_target = str(getattr(wire, "target_ref", None) or metadata.get("execution_target") or item.target).split("#easm-wire-", 1)[0].strip()
+    _item_tool = str(getattr(item, "tool_name", None) or getattr(wire, "tool_name", None) or "").lower().strip()
+    if _item_tool in {"nc-probe", "nc"} or (
+        requested_target
+        and not requested_target.startswith(("http://", "https://"))
+        and ":" in str(getattr(item, "target", "") or "")
+    ):
+        # Sonda TCP RAW (host:port): não existe contrato de request HTTP a
+        # resolver — o alvo do wire (host:port, com a porta extraída do
+        # finding) É o alvo de execução. Sem este desvio, o fallback de
+        # endpoints abaixo escolhia um endpoint HTTP arbitrário do scan
+        # (scan #18: probe da porta 2000/tcp de aeronauta executou contra
+        # rbac141 sem porta — veredito inválido).
+        raw_target = str(getattr(item, "target", "") or "").split("#easm-wire-", 1)[0].strip()
+        if ":" not in raw_target:
+            raw_target = requested_target
+        return {
+            "status": "resolved",
+            "wire_id": int(wire.id),
+            "execution_target": raw_target,
+            "method": "TCP",
+            "parameter_ref": "",
+            "parameter_location": "",
+            "endpoint_id": None,
+            "source": "wire_target_raw_tcp",
+        }
     authoritative_request = None
     if parameter and parameter_location != "response_header" and requested_target.startswith(("http://", "https://")):
         observed_rows = (

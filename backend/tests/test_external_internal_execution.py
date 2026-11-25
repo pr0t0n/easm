@@ -34,6 +34,64 @@ def test_execution_context_is_limited_to_g0_and_g1() -> None:
     assert inventory_auth_context("internal") == "authenticated"
 
 
+def test_materialize_api_skill_endpoint_observations_maps_headers_and_context(monkeypatch) -> None:
+    import app.services.execution_context_service as ecs
+
+    endpoint = SimpleNamespace(id=7, url="https://api.example.test/api/users", normalized_url="")
+    upserted: list[dict] = []
+
+    class Query:
+        def filter(self, *args, **kwargs):
+            return self
+
+        def all(self):
+            return [endpoint]
+
+    class DB:
+        def query(self, *models):
+            return Query()
+
+    monkeypatch.setattr(
+        ecs,
+        "upsert_endpoint_observation",
+        lambda db, scan, ep, **kwargs: upserted.append({"endpoint": ep, **kwargs}),
+    )
+
+    parsed = {
+        "response_observations": [
+            {
+                "url": "https://api.example.test/api/users",
+                "skill_id": "skill.api.security_headers",
+                "identity_key": "anonymous",
+                "http_status": 200,
+                "content_type": "application/json",
+                "body_sha256": "abc",
+                "response_headers": {"server": "nginx"},
+            },
+            {
+                # o runner grava a URL na chave "endpoint" (forma canônica)
+                "endpoint": "https://api.example.test/api/users",
+                "skill_id": "skill.api.bola_idor",
+                "identity_key": "identity_1",
+                "http_status": 403,
+                "response_headers": {"www-authenticate": "Bearer"},
+            },
+            {"url": "https://other.example.test/outside", "skill_id": "skill.api.cors_misconfiguration"},
+            {"skill_id": "skill.api.sem_url"},
+        ]
+    }
+
+    count = ecs.materialize_api_skill_endpoint_observations(DB(), SimpleNamespace(id=18), parsed)  # type: ignore[arg-type]
+
+    assert count == 2
+    assert upserted[0]["endpoint"] is endpoint
+    assert upserted[0]["execution_context"] == "anonymous"
+    assert upserted[0]["status_code"] == 200
+    assert upserted[0]["metadata"]["response_headers"] == {"server": "nginx"}  # chave lida por surface_evidence_depth
+    assert upserted[0]["metadata"]["api_skill_id"] == "skill.api.security_headers"
+    assert upserted[1]["execution_context"] == "authenticated"
+
+
 def test_execution_plan_reconciler_derives_g1_running_g0_waiting() -> None:
     job = SimpleNamespace(
         id=82,

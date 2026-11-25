@@ -2142,6 +2142,7 @@ def build_scan_quality(db: Session, job: ScanJob) -> dict[str, Any]:
         "execution_metrics": execution_metrics,
         "execution_attempts": {"total": len(attempts), "states": dict(sorted(attempt_states.items())), "operational_failures": len(operational_attempt_failures)},
         "components": components,
+        "opportunity_flow": _build_opportunity_flow_summary(db, job),
         "summary": {
             "findings_total": len(findings),
             "false_positive_findings_excluded": len(finding_rows) - len(findings),
@@ -2170,6 +2171,106 @@ def build_scan_quality(db: Session, job: ScanJob) -> dict[str, Any]:
             "Reexecutar fases com work items falhos antes de concluir o relatório executivo.",
         ],
     }
+
+
+def _build_opportunity_flow_summary(db: Session, job: ScanJob) -> dict[str, Any]:
+    """Visão holística do novo fluxo: cheiro → follow-up → outcome → aprendizado.
+
+    Alimenta o painel do frontend: regras de oportunidade disparadas (builtin,
+    pack e draft JEV), itens emitidos e outcomes; precisão medida por regra
+    (pentest_outcome_metrics dimension=opportunity_rule); processadores
+    bloqueados com ação explícita; drafter shadow (drafts + calibração).
+    """
+    from app.models.models import JevDecision, PentestOutcomeMetric
+
+    out: dict[str, Any] = {
+        "items": [],
+        "rules": [],
+        "drafter": {"drafts": 0, "drafts_jev": 0, "activation": {}},
+        "processor_blocked": _processor_block_details(db, job),
+    }
+    try:
+        items = [
+            item for item in (
+                db.query(ScanWorkItem)
+                .filter(ScanWorkItem.scan_job_id == job.id)
+                .order_by(ScanWorkItem.id.asc())
+                .limit(2000)
+                .all()
+            )
+            if dict(item.item_metadata or {}).get("opportunity")
+        ]
+    except Exception:
+        items = []
+    by_rule: dict[str, dict[str, Any]] = {}
+    for item in items:
+        meta = dict(item.item_metadata or {})
+        opp = dict(meta.get("opportunity") or {})
+        rule_id = str(opp.get("rule_id") or "?")
+        by_rule.setdefault(rule_id, {"rule_id": rule_id, "tool": str(item.tool_name or ""), "note": str(opp.get("note") or ""), "items": 0, "statuses": {}})
+        by_rule[rule_id]["items"] += 1
+        status = str(item.status or "unknown")
+        by_rule[rule_id]["statuses"][status] = by_rule[rule_id]["statuses"].get(status, 0) + 1
+        out["items"].append({
+            "id": int(item.id),
+            "rule_id": rule_id,
+            "tool": str(item.tool_name or ""),
+            "target": str(item.target or "")[:200],
+            "status": status,
+            "phase_id": str(item.phase_id or ""),
+            "verifies_finding_id": meta.get("verifies_finding_id"),
+        })
+    try:
+        metrics = (
+            db.query(PentestOutcomeMetric)
+            .filter(
+                PentestOutcomeMetric.dimension == "opportunity_rule",
+                PentestOutcomeMetric.metric_key.in_(list(by_rule) or ["-"]),
+            )
+            .all()
+        )
+        precision = {
+            str(m.metric_key): {
+                "attempts": int(m.attempts or 0),
+                "confirmations": int(m.confirmations or 0),
+                "refutations": int(m.refutations or 0),
+            }
+            for m in metrics
+        }
+    except Exception:
+        precision = {}
+    out["rules"] = [
+        {**rule, "outcomes": precision.get(rule["rule_id"], {})}
+        for rule in sorted(by_rule.values(), key=lambda r: r["rule_id"])
+    ]
+    try:
+        drafts = (
+            db.query(JevDecision.source, func.count(JevDecision.id))
+            .filter(
+                JevDecision.scan_job_id == job.id,
+                JevDecision.question_id == "candidate_validation_draft",
+            )
+            .group_by(JevDecision.source)
+            .all()
+        )
+        out["drafter"]["drafts"] = sum(int(count) for _src, count in drafts)
+        out["drafter"]["drafts_jev"] = sum(int(count) for src, count in drafts if str(src) == "jev")
+        from app.models.models import JevQuestionCalibration
+        from app.services.opportunity_drafter import drafter_activation_ready
+
+        calibration = (
+            db.query(JevQuestionCalibration)
+            .filter(JevQuestionCalibration.question_id == "candidate_validation_draft")
+            .first()
+        )
+        out["drafter"]["concordance"] = {
+            "concordance": float(calibration.concordance or 0.0) if calibration else 0.0,
+            "samples": int(calibration.samples or 0) if calibration else 0,
+        }
+        out["drafter"]["activation"] = drafter_activation_ready(db)
+    except Exception:
+        pass
+    return out
 
 
 def _phase_status_counts(db: Session, scan_id: int, phase_ids: set[str]) -> dict[str, dict[str, int]]:

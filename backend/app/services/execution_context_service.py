@@ -351,6 +351,62 @@ def upsert_endpoint_observation(
     return row
 
 
+def materialize_api_skill_endpoint_observations(
+    db: Session,
+    scan: ScanJob,
+    parsed_result: dict[str, Any],
+    *,
+    source_tool: str = "api-skill-top20",
+) -> int:
+    """Materializa as response_observations do catálogo API Top20 como
+    EndpointObservation do inventário ofensivo. Sem isso as sondagens das
+    skills API viviam apenas dentro do resultado do work item e o painel de
+    superfície acusava "rotas sem análise de headers" mesmo com centenas de
+    respostas observadas (scan #18). Casa pelo URL normalizado; endpoints fora
+    do inventário são ignorados (a descoberta shadow já persiste os seus)."""
+    from app.services.offensive_inventory_service import normalize_url
+
+    observations = [
+        row for row in list(dict(parsed_result or {}).get("response_observations") or [])
+        if isinstance(row, dict) and str(row.get("url") or row.get("endpoint") or "").strip()
+    ]
+    if not observations:
+        return 0
+    by_key: dict[str, OffensiveEndpoint] = {}
+    for endpoint in db.query(OffensiveEndpoint).filter(OffensiveEndpoint.scan_job_id == scan.id).all():
+        for key in (endpoint.url, endpoint.normalized_url, normalize_url(str(endpoint.url or ""))):
+            if key:
+                by_key.setdefault(str(key), endpoint)
+    materialized = 0
+    for observation in observations:
+        url = str(observation.get("url") or observation.get("endpoint") or "").strip()
+        endpoint = by_key.get(url) or by_key.get(normalize_url(url))
+        if endpoint is None:
+            continue
+        identity_key = str(observation.get("identity_key") or "anonymous").strip().lower()
+        headers = dict(observation.get("response_headers") or {})
+        try:
+            upsert_endpoint_observation(
+                db,
+                scan,
+                endpoint,
+                execution_context="anonymous" if identity_key in {"", "anonymous"} else "authenticated",
+                source_tool=source_tool,
+                status_code=int(observation["http_status"]) if observation.get("http_status") is not None else None,
+                content_type=str(observation.get("content_type") or ""),
+                body_fingerprint=str(observation.get("body_sha256") or ""),
+                metadata={
+                    "source": "api_skill_top20",
+                    "api_skill_id": str(observation.get("skill_id") or ""),
+                    "response_headers": headers,
+                },
+            )
+            materialized += 1
+        except ValueError:
+            continue
+    return materialized
+
+
 def _fingerprint(rows: list[tuple[str, str, int | None, str | None]]) -> str:
     # Python cannot sort tuples that contain mixed ``None`` and ``int`` values
     # in the same position. Endpoint observations commonly have status_code=None

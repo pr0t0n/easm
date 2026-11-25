@@ -136,6 +136,96 @@ def test_api_top20_runner_reports_complete_endpoint_coverage(monkeypatch):
     assert result["attempts"] == 45
 
 
+def test_api_top20_endpoint_cap_records_coverage_gap(monkeypatch):
+    catalog = load_api_top20_skills()
+    bola = next(skill for skill in catalog["skills"] if skill["id"] == "skill.api.bola_idor")
+    monkeypatch.setattr(api_runner.requests, "Session", lambda: FakeSession(FakeResponse(status_code=200)))
+    endpoints = [
+        Endpoint(
+            method="GET",
+            url=f"https://api.example.test/api/users/{index}",
+            normalized_url=f"https://api.example.test/api/users/{index}",
+            parameters=[],
+            tags=["api"],
+            source_tool="api-spec",
+            documented=True,
+            metadata={},
+        )
+        for index in range(45)
+    ]
+
+    result = _run_endpoint_skill(
+        bola,
+        endpoints,
+        [Identity(key="anonymous", role="", headers={}, cookies={})],
+        {"timeout_seconds": 1, "max_endpoints_per_skill": 10},
+        True,
+    )
+
+    assert result["matched_endpoint_count"] == 45
+    assert result["selected_endpoint_count"] == 10
+    assert result["skipped_endpoint_count"] == 35
+    assert result["coverage_complete"] is False
+    assert result["coverage_gap_reason"] == "endpoint_limit_reached"
+
+
+def test_api_top20_time_budget_exhaustion_marks_partial_coverage(monkeypatch):
+    import time as _time
+
+    catalog = load_api_top20_skills()
+    bola = next(skill for skill in catalog["skills"] if skill["id"] == "skill.api.bola_idor")
+    monkeypatch.setattr(api_runner.requests, "Session", lambda: FakeSession(FakeResponse(status_code=200)))
+    endpoints = [
+        Endpoint(
+            method="GET",
+            url=f"https://api.example.test/api/users/{index}",
+            normalized_url=f"https://api.example.test/api/users/{index}",
+            parameters=[],
+            tags=["api"],
+            source_tool="api-spec",
+            documented=True,
+            metadata={},
+        )
+        for index in range(5)
+    ]
+
+    result = _run_endpoint_skill(
+        bola,
+        endpoints,
+        [Identity(key="anonymous", role="", headers={}, cookies={})],
+        {"timeout_seconds": 1},
+        True,
+        deadline=_time.monotonic() - 1,  # orçamento já estourado
+    )
+
+    assert result["attempts"] == 0
+    assert result["coverage_complete"] is False
+    assert result["coverage_gap_reason"] == "time_budget_exhausted"
+    assert result["time_budget_exhausted"] is True
+    assert "time_budget_exhausted" in (result["blocked_reason"] or "")
+
+
+def test_api_top20_pg_json_safe_strips_nul_bytes():
+    import json as _json
+
+    from app.services.api_skill_top20_runner import _pg_json_safe
+
+    dirty = {
+        "payload": "u\x00ser",
+        "observations": [{"response_body": "bin\x00ary", "nested": ["a\x00"]}],
+        "untouched": 42,
+    }
+    clean = _pg_json_safe(dirty)
+
+    assert clean["payload"] == "user"
+    assert clean["observations"][0]["response_body"] == "binary"
+    assert clean["observations"][0]["nested"] == ["a"]
+    assert clean["untouched"] == 42
+    # o contrato real: o JSON serializado não pode carregar o escape \u0000,
+    # que o PostgreSQL rejeita em colunas text/jsonb
+    assert "\\u0000" not in _json.dumps(clean)
+
+
 def test_api_top20_reanchors_reused_inventory_to_current_target_scheme():
     url = _canonical_endpoint_url(
         "http://api.example.test/api/users/123",

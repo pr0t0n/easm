@@ -7,7 +7,9 @@ from app.services.candidate_validators import (
     classify_candidate_family,
     extract_passive_signal,
     is_passive_observation,
+    needs_nc_probe,
     signals_match,
+    waf_interstitial_detected,
     FAMILY_VALIDATORS,
 )
 
@@ -149,8 +151,16 @@ def test_guardrail_category_defacement_and_lfi():
 def test_non_guardrail_finding_returns_none():
     from app.services.candidate_validators import guardrail_category
     assert guardrail_category("Header de seguranca ausente: hsts") is None
-    assert guardrail_category("SQL injection in login parameter") is None
     assert guardrail_category("Portas abertas detectadas: host (1 porta)") is None
+
+
+def test_guardrail_category_sqli_mapping_allowed():
+    # SQLi é categoria guardrail com nuance: extração bloqueada, mapeamento de
+    # estrutura (bancos/tabelas/colunas) é a prova autorizada.
+    from app.services.candidate_validators import build_human_test_command, guardrail_category
+    assert guardrail_category("SQL injection in login parameter") == "sqli"
+    cmd = build_human_test_command("SQL injection in login parameter", "sqlmap", {"url": "https://x.example.com/login?u=1"})
+    assert "GUARDRAIL" in cmd and "--dbs" in cmd and "--dump" in cmd.split("Bloqueado")[1]
 
 
 def test_human_test_command_includes_url_and_policy():
@@ -253,3 +263,30 @@ def test_all_active_families_have_complete_packs():
         if fam in non_test:
             continue
         assert pack.get("validators"), fam
+
+
+def test_tcpwrapped_network_ports_classify_as_exposed_service():
+    details = {
+        "network": {
+            "ports": [
+                "{'port': 80, 'proto': 'tcp', 'service': 'tcpwrapped', 'tcpwrapped': True}",
+                "{'port': 2000, 'proto': 'tcp', 'service': 'tcpwrapped', 'tcpwrapped': True}",
+            ]
+        }
+    }
+    family = classify_candidate_family(
+        "Portas inconclusivas (tcpwrapped): alvo.test (2 portas)", "nmap", details,
+    )
+    assert family == "exposed_service"
+
+    signal = extract_passive_signal(
+        "Portas inconclusivas (tcpwrapped): alvo.test (2 portas)", "nmap", details,
+    )
+    # Porta não-padrão tcpwrapped tem prioridade (caso 2000/tcp do scan #18)
+    assert signal["port"] == 2000
+    assert signal["ports"] == [80, 2000]
+
+
+def test_needs_nc_probe_for_tcpwrapped_title():
+    assert needs_nc_probe("Portas inconclusivas (tcpwrapped): alvo.test", {}) is True
+    assert needs_nc_probe("Porta 443/tcp open https", {}) is False

@@ -21,11 +21,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def _load_by_path(rel_path: str):
     module_name = f"guardrail_consistency_test_{uuid.uuid4().hex}"
-    spec = importlib.util.spec_from_file_location(module_name, ROOT / rel_path)
+    path = ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(module_name, path)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
-    spec.loader.exec_module(module)
+    # Imports sibling do módulo (ex.: mcp_server → result_envelope) resolvem
+    # pelo diretório do arquivo, não pelo cwd do pytest.
+    sys.path.insert(0, str(path.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(path.parent))
     return module
 
 

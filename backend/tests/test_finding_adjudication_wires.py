@@ -284,3 +284,137 @@ def test_nuclei_info_match_does_not_confirm_high_credential_exposure_claim():
     assert result["negative_signal"] is True
     assert result["reason"] == "claim_mismatch:no_credential_or_secret_exposure_observed"
     assert result["generic_tool_outcome"]["result"] == "confirmed"
+
+
+def _wire(action_id="run_family_validator"):
+    return SimpleNamespace(action_id=action_id)
+
+
+def _item(stdout="", status="completed", tool="nuclei-headers"):
+    return SimpleNamespace(status=status, tool_name=tool, result={"stdout_full": stdout})
+
+
+def test_waf_interstitial_in_original_evidence_is_refuted_false_positive():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    # Caso real do scan #18: dirsearch reportou 200 em /api/backup, mas quem
+    # respondeu foi o WAF (F5 ASM) com a página "Request Rejected".
+    finding = SimpleNamespace(
+        title="Paths sensiveis expostos (dirsearch): 1 encontrado",
+        tool="dirsearch",
+        severity="medium",
+        details={"evidence": "/api/backup 200 <html><head><title>Request Rejected</title></head><body>The requested URL was rejected. Please consult with your administrator.<br>Your support ID is: 4342166951287588089</body></html>"},
+    )
+
+    result = _terminal_wire_resolution(_wire(), _item(stdout=""), finding, {"result": "candidate"})
+
+    assert result["result"] == "refuted"
+    assert result["reason"] == "waf_interstitial_in_original_evidence:false_positive"
+
+
+def test_waf_interstitial_on_reprobe_of_exposed_path_is_refuted():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    finding = SimpleNamespace(
+        title="Paths sensiveis expostos (dirsearch): 1 encontrado",
+        tool="dirsearch",
+        severity="medium",
+        details={"matched_at": "https://alvo.test/api/backup", "evidence": "/api/backup 200"},
+    )
+    reprobe = "<html><head><title>Request Rejected</title></head><body>The requested URL was rejected. Your support ID is: 123</body></html>"
+
+    result = _terminal_wire_resolution(_wire(), _item(stdout=reprobe), finding, {"result": "candidate"})
+
+    assert result["result"] == "refuted"
+    assert result["reason"].startswith("waf_interstitial_on_reprobe")
+
+
+def test_missing_header_still_missing_on_reprobe_confirms():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    finding = SimpleNamespace(
+        title="Header de seguranca ausente",
+        tool="wapiti",
+        severity="medium",
+        details={"header_name": "content-security-policy"},
+    )
+    reprobe = "HTTP/1.1 200 OK\nserver: awselb/2.0\ncontent-type: text/html\n"
+
+    result = _terminal_wire_resolution(_wire(), _item(stdout=reprobe), finding, {"result": "candidate"})
+
+    assert result["result"] == "confirmed"
+    assert "still missing" in result["reason"]
+
+
+def test_guardrail_family_gets_human_review_with_test_command():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    finding = SimpleNamespace(
+        title="SQL injection em parametro id",
+        tool="wapiti",
+        severity="high",
+        details={"url": "https://alvo.test/item?id=1", "evidence": "sql injection"},
+    )
+
+    result = _terminal_wire_resolution(_wire(), _item(stdout="generic output"), finding, {"result": "candidate"})
+
+    assert result["result"] == "needs_human_review"
+    assert result["reason"].startswith("guardrail_blocked_category:sqli")
+    assert "--dbs" in result["human_test_command"]
+    assert "--dump" in result["human_test_command"].split("Bloqueado")[1]  # citado só como bloqueado
+
+
+def test_informational_finding_closes_as_not_applicable():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    finding = SimpleNamespace(
+        title="URLs históricas descobertas (gau): 11 endpoints",
+        tool="gau",
+        severity="info",
+        details={},
+    )
+
+    result = _terminal_wire_resolution(_wire(), _item(stdout="https://alvo.test/a\n"), finding, {"result": "candidate"})
+
+    assert result["result"] == "not_applicable"
+    assert result["reason"] == "informational_observation"
+
+
+def test_completed_revalidation_without_reproduction_is_refuted():
+    from app.services.finding_adjudication import _terminal_wire_resolution
+
+    finding = SimpleNamespace(
+        title="Apache Log4j2 Remote Code Injection",
+        tool="nuclei",
+        severity="critical",
+        details={"evidence": "CVE-2021-44228"},
+    )
+
+    result = _terminal_wire_resolution(
+        _wire("collect_baseline"), _item(stdout="nuclei ran 4200 templates, no matches"), finding, {"result": "candidate"},
+    )
+
+    assert result["result"] == "refuted"
+    assert "not_reproduced_on_completed_revalidation" in result["reason"]
+
+
+def test_deterministic_verdict_honors_wire_terminal_statuses():
+    base = _dossier()
+    base["quality"]["missing_artifacts"] = []
+
+    for status, verdict in (
+        ("refuted", "refuted"),
+        ("not_applicable", "not_applicable"),
+        ("needs_human_review", "needs_human_review"),
+        ("confirmed", "confirmed"),
+    ):
+        dossier = _dossier()
+        dossier["finding"]["verification_status"] = status
+        dossier["quality"]["missing_artifacts"] = []
+        result = deterministic_verdict(dossier)
+        assert result["verdict"] == verdict, f"{status} -> {result}"
+
+    # not_applicable informacional não é falso positivo na projeção
+    dossier = _dossier()
+    dossier["finding"]["verification_status"] = "not_applicable"
+    assert deterministic_verdict(dossier)["reason_code"] == "informational_observation"

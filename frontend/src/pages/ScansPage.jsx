@@ -985,6 +985,67 @@ function QualityPanel({ quality, scan }) {
         </div>
       )}
 
+      {(() => {
+        const flow = quality.opportunity_flow || {};
+        const flowRules = Array.isArray(flow.rules) ? flow.rules : [];
+        const flowBlocked = Array.isArray(flow.processor_blocked) ? flow.processor_blocked : [];
+        const drafter = flow.drafter || {};
+        const drafterActivation = drafter.activation || {};
+        const drafterConcordance = drafter.concordance || {};
+        if (!flowRules.length && !flowBlocked.length && !(drafter.drafts || 0)) return null;
+        const statusColor = (statuses) => {
+          if (statuses?.failed) return "var(--sev-critical-text)";
+          if (statuses?.completed || statuses?.done) return "var(--sev-low-text)";
+          return "var(--sev-medium-text)";
+        };
+        return (
+          <div style={{ border: "1px solid var(--line-soft)", borderRadius: 8, padding: "9px 10px", marginBottom: 10, background: "var(--surface-soft)" }}>
+            <div style={{ fontSize: 11, fontWeight: 800, color: "var(--ink-soft)", marginBottom: 7 }}>Fluxo de oportunidade (plano + cheiro)</div>
+            {flowRules.length > 0 && (
+              <div style={{ display: "grid", gap: 5, marginBottom: 8 }}>
+                {flowRules.slice(0, 6).map((rule) => (
+                  <div key={`opp-rule-${rule.rule_id}`} style={{ fontSize: 11.5, color: "var(--ink-muted)", lineHeight: 1.35 }}>
+                    <span className="sk-mono" style={{ color: "var(--ink)", fontWeight: 700 }}>{rule.rule_id}</span>{" "}
+                    → <strong style={{ color: "var(--ink)" }}>{rule.tool}</strong>{" "}
+                    <span className="sk-mono" style={{ color: statusColor(rule.statuses) }}>
+                      {rule.items} item(s) · {Object.entries(rule.statuses || {}).map(([st, n]) => `${st}:${n}`).join(" ")}
+                    </span>
+                    {rule.outcomes && (rule.outcomes.confirmations || rule.outcomes.refutations) ? (
+                      <span className="sk-mono" style={{ marginLeft: 6, color: "var(--ink-soft)" }}>
+                        ({rule.outcomes.confirmations || 0}✓/{rule.outcomes.refutations || 0}✗)
+                      </span>
+                    ) : null}
+                    {rule.note && <div style={{ fontSize: 10.5, color: "var(--ink-soft)" }}>{rule.note}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {(drafter.drafts || 0) > 0 && (
+              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginBottom: flowBlocked.length ? 8 : 0, lineHeight: 1.4 }}>
+                Drafter LLM (shadow): <strong style={{ color: "var(--ink)" }}>{drafter.drafts_jev || 0}/{drafter.drafts || 0} rascunhos JEV</strong>
+                {" · "}concordância <span className="sk-mono">{((drafterConcordance.concordance || 0) * 100).toFixed(0)}%</span>
+                {" · "}ativação{" "}
+                <strong style={{ color: drafterActivation.ready ? "var(--sev-low-text)" : "var(--ink-soft)" }}>
+                  {drafterActivation.ready ? "LIBERADA" : `calibrando (${drafterActivation.samples || 0}/${drafterActivation.min_samples || 20} amostras)`}
+                </strong>
+              </div>
+            )}
+            {flowBlocked.length > 0 && (
+              <div style={{ display: "grid", gap: 5 }}>
+                {flowBlocked.slice(0, 5).map((row, idx) => (
+                  <div key={`proc-blocked-${idx}`} style={{ fontSize: 11.5, color: "var(--ink-muted)", lineHeight: 1.35 }}>
+                    <span className="sk-mono" style={{ color: "var(--sev-medium-text)", fontWeight: 700 }}>{row.processor}</span>
+                    {row.family ? <span className="sk-mono" style={{ marginLeft: 5, color: "var(--ink-soft)" }}>({row.family})</span> : null}
+                    {" — "}{String(row.reason || "").replace(/_/g, " ")}
+                    {row.operator_action && <div style={{ fontSize: 10.5, color: "var(--ink-soft)" }}>Ação: {row.operator_action}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, marginBottom: 10 }}>
         <div style={{ border: "1px solid var(--line-soft)", borderRadius: 8, padding: "8px 9px", background: "var(--surface-soft)" }}>
           <div style={{ fontSize: 10.5, color: "var(--ink-muted)", textTransform: "uppercase", letterSpacing: "0.04em" }}>P21 validação</div>

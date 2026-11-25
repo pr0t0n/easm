@@ -527,6 +527,10 @@ def _extract_nmap_findings(
     if not stdout:
         return findings
 
+    # Alvo de wire (target#easm-wire-N) nunca vaza para o asset do finding —
+    # o sufixo é rastreabilidade interna da fila, não parte do hostname.
+    target = str(target or "").split("#easm-wire-", 1)[0].strip()
+
     # Extract open ports — match PORT/PROTO  STATE  SERVICE [VERSION]
     # Stop version at any trailing NSE script output (e.g., |_http-server-header:...)
     # IMPORTANTE: o separador antes do grupo de versão NÃO pode ser \s+ — \s

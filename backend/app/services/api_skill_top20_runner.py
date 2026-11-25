@@ -666,10 +666,13 @@ def _response_observation(skill: dict[str, Any], endpoint: Endpoint, identity: I
         observation.update({"error": result.get("error"), "detail": result.get("detail")})
     # Evidence for the per-endpoint drill-down: executed cURL, request body and
     # the response body/status, so clicking an endpoint shows exactly what ran.
+    # response_headers alimenta a materialização de EndpointObservation (gap
+    # "rotas sem análise de headers" do painel de superfície).
     observation.update({
         "curl": result.get("curl"),
         "request_body": result.get("request_body") or "",
         "response_status": result.get("response_status"),
+        "response_headers": dict(result.get("response_headers") or {}),
         "response_body": result.get("response_body") or "",
         "response_truncated": bool(result.get("response_truncated")),
     })
@@ -925,7 +928,7 @@ _API_ROUTE_WORDLIST = [
 ]
 
 
-def _discover_shadow_routes(session: requests.Session, endpoints: list[Endpoint], identities: list[Identity], scope: list[str], *, limit: int = 180, timeout: int = 8) -> list[Endpoint]:
+def _discover_shadow_routes(session: requests.Session, endpoints: list[Endpoint], identities: list[Identity], scope: list[str], *, limit: int = 180, timeout: int = 8, deadline: float | None = None) -> list[Endpoint]:
     """Active route discovery: probe candidate API routes derived from the spec's
     own path prefixes/resource names + a curated wordlist, to surface endpoints
     NOT present in the submitted spec/crawl. A non-404/<500 response means the
@@ -951,6 +954,8 @@ def _discover_shadow_routes(session: requests.Session, endpoints: list[Endpoint]
     for base in sorted(bases, key=len):
         for w in words:
             if probes >= limit:
+                return discovered
+            if deadline is not None and time.monotonic() > deadline:
                 return discovered
             url = urljoin(base, w)
             if not url.startswith(("http://", "https://")) or not _host_allowed(url, scope):
@@ -1025,6 +1030,20 @@ def _worst_sev(sevs: list[str]) -> str:
     return best
 
 
+def _pg_json_safe(value: Any) -> Any:
+    """PostgreSQL text/jsonb rejeita o caractere NUL (\\u0000). Payloads de fuzz
+    e corpos de resposta binários podem carregá-lo na evidência; remove
+    recursivamente para a persistência do resultado não falhar
+    (UntranslatableCharacter no scan_work_items.result, scan #18)."""
+    if isinstance(value, str):
+        return value.replace("\x00", "") if "\x00" in value else value
+    if isinstance(value, dict):
+        return {key: _pg_json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pg_json_safe(item) for item in value]
+    return value
+
+
 def _run_endpoint_skill(
     skill: dict[str, Any],
     endpoints: list[Endpoint],
@@ -1035,9 +1054,22 @@ def _run_endpoint_skill(
     *,
     fuzz_library_budget: int = 0,
     fuzz_library_size: int = 10_000,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
-    max_endpoints = 0
+    # Sem cap por skill o catálogo inteiro sondava TODOS os endpoints por skill
+    # (27 skills × 200+ endpoints × timeout de 10s = horas contra egress lento;
+    # scan #18: jobs MCP rodando >35min sem terminar). O cap vem do catálogo
+    # (default_limits.max_endpoints_per_skill); 0 = ilimitado. O gap de
+    # cobertura é registrado explicitamente (coverage_gap_reason), nunca mudo.
+    try:
+        max_endpoints = max(0, int(limits.get("max_endpoints_per_skill") or 0))
+    except (TypeError, ValueError):
+        max_endpoints = 0
     timeout = int(limits.get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+
+    def _time_exhausted() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
     all_matching = _select_endpoints(skill, endpoints, 0)
     selected = _select_endpoints(skill, endpoints, max_endpoints)
     selected_count = len(selected)
@@ -1064,6 +1096,7 @@ def _run_endpoint_skill(
     findings: list[dict[str, Any]] = []
     observations: list[dict[str, Any]] = []
     attempts = 0
+    time_exhausted = False
     blocked_reasons: set[str] = set()
     if skill.get("mutating_confirmation_requires_fixture") and not allow_mutations:
         blocked_reasons.add("mutation_fixture_or_allow_mutations_required")
@@ -1072,6 +1105,13 @@ def _run_endpoint_skill(
     with requests.Session() as session:
         requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
         for ep in selected:
+            if _time_exhausted():
+                # Orçamento de tempo do catálogo estourou: para a skill aqui e
+                # registra o gap de cobertura explicitamente (parcial auditável,
+                # nunca um "completed" silencioso sem ter sondado).
+                time_exhausted = True
+                blocked_reasons.add("time_budget_exhausted")
+                break
             skill_id = str(skill.get("id") or "")
             active_identities = identities if skill.get("requires_authorization") else identities[:1]
             for identity in active_identities:
@@ -1109,6 +1149,8 @@ def _run_endpoint_skill(
                     retry_after = ""
                     method = _probe_method(skill, ep)
                     for i in range(burst):
+                        if _time_exhausted():
+                            break
                         attempts += 1
                         result = _request(session, method, ep.url, identity, timeout=timeout)
                         if i < 4 or (result.get("response") is not None and int(getattr(result.get("response"), "status_code", 0)) == 429):
@@ -1283,6 +1325,8 @@ def _run_endpoint_skill(
                         fuzz_library_budget=fuzz_library_budget,
                         fuzz_library_size=fuzz_library_size,
                     ):
+                        if _time_exhausted():
+                            break
                         attempts += 1
                         result = _request(session, fmethod, furl, identity, json_body=fbody, timeout=timeout)
                         obs = _response_observation(skill, ep, identity, fmethod, result)
@@ -1487,16 +1531,24 @@ def _run_endpoint_skill(
                     text = body[:12000].lower()
                     if status_code == 200 and ("openid" in text or "issuer" in text or "jwks_uri" in text) and ("pkce" not in text and "code_challenge" not in text):
                         findings.append(_finding(skill, ep.url, "Metadado OAuth/OIDC não evidencia PKCE/code_challenge.", identity.key, evidence_extra=_response_evidence(baseline, method)))
+    coverage_complete = selected_count >= matched_count and not time_exhausted
+    if time_exhausted:
+        coverage_gap_reason: str | None = "time_budget_exhausted"
+    elif selected_count < matched_count:
+        coverage_gap_reason = "endpoint_limit_reached"
+    else:
+        coverage_gap_reason = None
     return {
         "status": "completed",
         "selected": selected_count,
         "selected_endpoint_count": selected_count,
         "matched_endpoint_count": matched_count,
         "skipped_endpoint_count": max(0, matched_count - selected_count),
-        "coverage_complete": selected_count >= matched_count,
-        "coverage_gap_reason": None if selected_count >= matched_count else "endpoint_limit_reached",
+        "coverage_complete": coverage_complete,
+        "coverage_gap_reason": coverage_gap_reason,
         "attempts": attempts,
         "request_limit": None,
+        "time_budget_exhausted": time_exhausted,
         "blocked_reason": ",".join(sorted(blocked_reasons)) or None,
         "findings": findings,
         "observations": observations,
@@ -1639,6 +1691,19 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
             spec_fallback_reason = "api_spec_unavailable_using_previous_inventory"
         limits = dict(catalog.get("default_limits") or {})
         allow_mutations = bool(api_config.get("allow_mutations"))
+        # Orçamento de tempo do catálogo inteiro. Sem ele, um estate lento
+        # (egress instável/WAF) deixava o run síncrono rodando por horas e o
+        # adaptador MCP estourava o read timeout (scan #18: 12 jobs >35min).
+        # Skills que não couberem no orçamento são registradas como skipped
+        # com blocked_reason explícito — o resultado por skill sempre existe.
+        try:
+            time_budget_seconds = max(
+                60,
+                int(os.getenv("API_TOP20_TIME_BUDGET_SECONDS") or limits.get("time_budget_seconds") or 1500),
+            )
+        except (TypeError, ValueError):
+            time_budget_seconds = 1500
+        deadline = time.monotonic() + time_budget_seconds
         # Route all probes through a headless Caido (traffic/replay engine) when
         # the scan opted in and Caido is reachable; otherwise direct requests.
         caido_status = {"enabled": False, "detail": "not_configured"}
@@ -1664,6 +1729,25 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
         for skill in skills:
             if str(skill.get("id")) == "skill.api.business_flow_fraud_bypass":
                 continue  # handled by the dedicated stateful flow runner below
+            if time.monotonic() > deadline and not skill.get("local_analysis"):
+                # Orçamento esgotado: registra a skill como não executada por
+                # budget (resultado por skill SEMPRE existe — é o que fecha o
+                # gap "catálogo incompleto" do painel sem esconder a parcialidade).
+                # Skills local_analysis (auditoria de spec, decode de JWT) não
+                # fazem rede: rodam mesmo com o orçamento esgotado.
+                skill_results.append({
+                    "skill_id": skill.get("id"),
+                    "name": skill.get("name"),
+                    "priority": skill.get("priority"),
+                    "status": "skipped",
+                    "selected_endpoints": 0,
+                    "attempts": 0,
+                    "coverage_complete": False,
+                    "coverage_gap_reason": "time_budget_exhausted",
+                    "blocked_reason": "time_budget_exhausted",
+                    "findings": 0,
+                })
+                continue
             if str(skill.get("id")) == "skill.api.inventory_shadow_api":
                 # Descoberta ATIVA de rotas (kiterunner): acha endpoints fora da
                 # spec/collection enviada. O BOLA do DevOps é um shadow endpoint.
@@ -1671,7 +1755,7 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
                 try:
                     with requests.Session() as _ds:
                         requests.packages.urllib3.disable_warnings()  # type: ignore[attr-defined]
-                        discovered = _discover_shadow_routes(_ds, endpoints, identities, scope)
+                        discovered = _discover_shadow_routes(_ds, endpoints, identities, scope, deadline=deadline)
                 except Exception:
                     discovered = []
                 if discovered:
@@ -1707,6 +1791,7 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
                     test_variables,
                     fuzz_library_budget=fuzz_library_budget,
                     fuzz_library_size=fuzz_library_size,
+                    deadline=deadline,
                 )
             all_findings.extend(result.get("findings") or [])
             all_observations.extend(result.get("observations") or [])
@@ -1733,6 +1818,15 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
         flow_dynamic = False
         flow_steps: list[dict[str, Any]] = []
         _bf_skill = next((s for s in skills if str(s.get("id")) == "skill.api.business_flow_fraud_bypass"), None)
+        if _bf_skill is not None and time.monotonic() > deadline:
+            skill_results.append({
+                "skill_id": _bf_skill.get("id"), "name": _bf_skill.get("name"),
+                "priority": _bf_skill.get("priority"),
+                "status": "skipped", "selected_endpoints": 0, "attempts": 0,
+                "coverage_complete": False, "coverage_gap_reason": "time_budget_exhausted",
+                "blocked_reason": "time_budget_exhausted", "findings": 0,
+            })
+            _bf_skill = None
         if _bf_skill is not None:
             try:
                 from app.services.api_flow_runner import VariableStore, run_business_flow, run_generic_flow
@@ -1802,6 +1896,10 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
             ],
             "finding_count": len(all_findings),
             "response_observation_count": len(all_observations),
+            "time_budget_seconds": time_budget_seconds,
+            "time_budget_exhausted": any(
+                item.get("coverage_gap_reason") == "time_budget_exhausted" for item in skill_results
+            ),
             "response_observations": all_observations[:300],
             "anonymous_exposure_candidates": len([
                 finding for finding in all_findings
@@ -1838,10 +1936,10 @@ def run_api_top20_for_scan(scan_id: int, target: str, *, api_skill_id: str | Non
             "exit_code": 0,
             "tool": "api-skill-top20",
             "target": target,
-            "stdout": json.dumps(parsed, ensure_ascii=False, sort_keys=True),
-            "parsed": parsed,
-            "findings_extracted": all_findings,
-            "findings": all_findings,
+            "stdout": json.dumps(_pg_json_safe(parsed), ensure_ascii=False, sort_keys=True),
+            "parsed": _pg_json_safe(parsed),
+            "findings_extracted": _pg_json_safe(all_findings),
+            "findings": _pg_json_safe(all_findings),
         }
     finally:
         db.close()

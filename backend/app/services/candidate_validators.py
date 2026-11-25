@@ -55,7 +55,7 @@ _PASSIVE_TOOLS = {
     "wafw00f", "theharvester", "h8mail", "curl-headers", "nuclei-headers",
 }
 
-_PORT_TITLE_RE = re.compile(r"\b(porta|port)\b", re.IGNORECASE)
+_PORT_TITLE_RE = re.compile(r"\b(portas?|ports?)\b", re.IGNORECASE)
 _HEADER_TITLE_PREFIXES = (
     "header de seguranca", "header de segurança", "missing security header",
     "http missing security headers",
@@ -68,6 +68,52 @@ _FINGERPRINT_TITLE_PREFIXES = (
 _OSINT_TITLE_PREFIXES = (
     "e-mail", "email", "portas expostas (shodan)", "informação de servidor exposta em cabeçalhos http (shodan)",
 )
+
+
+def _network_ports(details: dict[str, Any]) -> list[int]:
+    """Portas do bloco estruturado details.network.ports (lista de dicts ou de
+    dicts stringificados pelo parser legado)."""
+    network = details.get("network") if isinstance(details.get("network"), dict) else {}
+    raw = list((network or {}).get("ports") or [])
+    ports: list[int] = []
+    for entry in raw:
+        if isinstance(entry, dict):
+            value = entry.get("port")
+        else:
+            match = re.search(r"['\"]port['\"]\s*:\s*(\d{1,5})", str(entry))
+            value = match.group(1) if match else None
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 < port < 65536 and port not in ports:
+            ports.append(port)
+    return ports
+
+
+def _tcpwrapped_ports(details: dict[str, Any]) -> list[int]:
+    """Portas marcadas tcpwrapped (nmap não identificou o serviço)."""
+    network = details.get("network") if isinstance(details.get("network"), dict) else {}
+    raw = list((network or {}).get("ports") or [])
+    ports: list[int] = []
+    for entry in raw:
+        text = str(entry)
+        if isinstance(entry, dict):
+            if not entry.get("tcpwrapped") and "tcpwrapped" not in str(entry.get("service") or ""):
+                continue
+            value = entry.get("port")
+        else:
+            if "tcpwrapped" not in text.lower():
+                continue
+            match = re.search(r"['\"]port['\"]\s*:\s*(\d{1,5})", text)
+            value = match.group(1) if match else None
+        try:
+            port = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 < port < 65536 and port not in ports:
+            ports.append(port)
+    return ports
 
 
 def classify_candidate_family(title: str, tool: str, details: dict[str, Any] | None = None) -> str | None:
@@ -83,14 +129,17 @@ def classify_candidate_family(title: str, tool: str, details: dict[str, Any] | N
 
     if str(details.get("header_name") or "").strip() or title_l.startswith(_HEADER_TITLE_PREFIXES):
         return "security_headers"
+    # OSINT primeiro: "Portas expostas (Shodan)" é corroboração de fonte
+    # passiva, não re-probe de porta — o título menciona porta mas a origem
+    # é terceira (shodan/theharvester), então a família é osint_exposure.
+    if tool_l in {"theharvester", "h8mail", "shodan-cli"} or title_l.startswith(_OSINT_TITLE_PREFIXES):
+        return "osint_exposure"
     if _PORT_TITLE_RE.search(title_l) or (
         tool_l in {"nmap", "naabu", "masscan", "shodan-cli"}
         and re.search(r"\b\d{1,5}/tcp\b", f"{title_l} {str(details.get('evidence') or '').lower()}")
-    ):
-        if tool_l in {"nmap", "naabu", "masscan", "shodan-cli"}:
+    ) or (tool_l in {"nmap", "naabu", "masscan"} and _network_ports(details)):
+        if tool_l in {"nmap", "naabu", "masscan"}:
             return "exposed_service"
-    if tool_l in {"theharvester", "h8mail"} or title_l.startswith(_OSINT_TITLE_PREFIXES):
-        return "osint_exposure"
     if tool_l in {"whatweb", "httpx", "wafw00f", "tech_correlator"} or title_l.startswith(_FINGERPRINT_TITLE_PREFIXES):
         return "tech_fingerprint"
     if tool_l in {"gitleaks", "trufflehog", "nuclei-exposure"}:
@@ -142,6 +191,7 @@ GUARDRAIL_FAMILIES: dict[str, str] = {
     "data_destruction": "data destruction / wipe",
     "lfi": "local file inclusion (leitura de arquivos do servidor — política)",
     "lfri": "local/remote file inclusion (leitura de arquivos do servidor — política)",
+    "sqli": "sql injection (extração de dados bloqueada — MAPEAMENTO de estrutura é permitido)",
 }
 
 _HINT_TO_FAMILY: list[tuple[tuple[str, ...], str]] = [
@@ -172,6 +222,18 @@ def build_human_test_command(title: str, tool: str, details: dict[str, Any] | No
     details = dict(details or {})
     url = str(details.get("matched_at") or details.get("url") or details.get("asset") or "<alvo>")
     family = guardrail_category(title, details) or "unknown"
+    if family == "sqli":
+        # SQLi é categoria guardrail com nuance: a confirmação destrutiva (dump)
+        # é bloqueada, mas o MAPEAMENTO de estrutura (bancos/tabelas/colunas) é
+        # a prova autorizada — o comando abaixo já respeita o sanitizador.
+        return (
+            "# GUARDRAIL: sql injection — extração de dados bloqueada; MAPEAMENTO de estrutura autorizado\n"
+            f"sqlmap -u '{url}' --batch --answers=exploit=N --dbs --threads=4\n"
+            "# Depois: --tables -D <banco> e --columns -D <banco> -T <tabela> (só estrutura).\n"
+            "# Bloqueado pelo sanitizador: --dump/--dump-all, --passwords, --sql-query/shell, "
+            "--os-shell, --file-read/--file-write.\n"
+            f"# Ferramenta original do achado: {tool or '-'}"
+        )
     return (
         f"# GUARDRAIL: {GUARDRAIL_FAMILIES.get(family, family)} — execução automatizada bloqueada\n"
         f"# Verificação manual autorizada (read-only, sem exploração):\n"
@@ -181,6 +243,45 @@ def build_human_test_command(title: str, tool: str, details: dict[str, Any] | No
     )
 
 
+# ─────────────────────────────────────────────────────────────
+# Intersticial de WAF — o "200" que o crawler viu é página de bloqueio
+# ─────────────────────────────────────────────────────────────
+
+# Assinaturas de páginas de bloqueio de WAF/edge que respondem HTTP 200 para
+# qualquer path (F5 ASM, Cloudflare, Incapsula, Akamai...). Um dirsearch/
+# crawler que reporta "path encontrado" sobre esse corpo gerou um FALSO
+# POSITIVO — quem respondeu foi o WAF, não a aplicação (caso real: scan #18,
+# /api/backup → "Request Rejected" com support ID).
+_WAF_INTERSTITIAL_TOKENS = (
+    "the requested url was rejected",
+    "your support id is",
+    "attention required! | cloudflare",
+    "sorry, you have been blocked",
+    "incapsula incident id",
+    "_incapsula_resource",
+    "request blocked by the security policy",
+    "blocked by the web application firewall",
+    "generated by cloudfront",
+)
+
+
+def waf_interstitial_detected(text: str) -> bool:
+    """True se o texto é uma página/intersticial de bloqueio de WAF."""
+    blob = str(text or "").lower()
+    if not blob.strip():
+        return False
+    if any(token in blob for token in _WAF_INTERSTITIAL_TOKENS):
+        return True
+    # Akamai: "Access Denied" + "Reference #<hex>" na mesma página.
+    if "access denied" in blob and re.search(r"reference\s*#\s*[0-9a-f]", blob):
+        return True
+    # F5 ASM clássico: título "Request Rejected" + instrução de consultar o
+    # administrador (assinatura do caso reportado no scan #18).
+    if "request rejected" in blob and "consult with your administrator" in blob:
+        return True
+    return False
+
+
 def extract_passive_signal(finding_title: str, tool: str, details: dict[str, Any] | None = None) -> dict[str, Any]:
     """Sinal essencial que a re-probe precisa reproduzir para confirmar."""
     details = dict(details or {})
@@ -188,10 +289,19 @@ def extract_passive_signal(finding_title: str, tool: str, details: dict[str, Any
     signal: dict[str, Any] = {"family": family}
 
     if family == "exposed_service":
+        # Prioridade: porta tcpwrapped não-padrão (o nmap não resolveu — é o
+        # alvo do probe RAW); depois tcpwrapped padrão; por fim texto livre.
+        structured = _tcpwrapped_ports(details)
+        non_standard = [port for port in structured if port not in {80, 443, 8080, 8443}]
+        chosen = (non_standard or structured or [None])[0]
         text = f"{finding_title} {details.get('evidence') or ''}"
         match = re.search(r"\b(\d{1,5})/tcp\b", str(text)) or re.search(r":(\d{1,5})\b", str(text))
-        if match:
-            signal["port"] = int(match.group(1))
+        if chosen is None and match:
+            chosen = int(match.group(1))
+        if chosen is not None:
+            signal["port"] = int(chosen)
+            if structured:
+                signal["ports"] = [int(port) for port in structured]
         svc = re.search(r"\b(open|aberta?)\s+([a-z0-9\-_/\.]+)", str(text).lower())
         if svc:
             signal["service_hint"] = svc.group(2)

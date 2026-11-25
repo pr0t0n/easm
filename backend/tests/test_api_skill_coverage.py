@@ -97,3 +97,42 @@ def test_api_skill_coverage_blocks_api_inventory_without_materialized_top20_skil
     assert snapshot["skills_total_zero_items"] == [27]
     assert any(gap["severity"] == "high" and gap["area"] == "api_skill_dispatch" for gap in snapshot["gaps"])
     assert any(gap["severity"] == "high" and gap["area"] == "api_skill_mcp" for gap in snapshot["gaps"])
+
+
+def test_single_catalog_run_marks_all_skill_results_completed():
+    """Um único item de catálogo (skill_results com N skills) drena o catálogo
+    inteiro — conclusão é por skill do resultado, não pela skill primária."""
+    skill_ids = [skill["id"] for skill in load_api_top20_skills()["skills"]]
+    catalog_item = SimpleNamespace(
+        id=9001,
+        status="completed",
+        tool_name="api-skill-top20",
+        target="https://api.example.test",
+        attempts=1,
+        item_metadata={"skill_id": "skill.family.api_security"},
+        result={
+            "parsed_result": {
+                "tool": "api-skill-top20",
+                "mcp_used": True,
+                "execution_path": "mcp_to_backend_api_skill",
+                "skills_total": len(skill_ids),
+                "skill_results": [
+                    {"skill_id": skill_id, "status": "completed", "findings": [], "observations": []}
+                    for skill_id in skill_ids
+                ],
+                "response_observations": [],
+            }
+        },
+    )
+
+    snapshot = build_api_skill_coverage_snapshot(
+        work_items=[catalog_item],
+        swagger_endpoints=[],
+        state={"rag_warmup": {"ok": True}},
+        expected_skill_ids=skill_ids,
+    )
+
+    assert sorted(snapshot["skills_completed_ids"]) == sorted(skill_ids)
+    assert sorted(snapshot["skills_completed_via_mcp_ids"]) == sorted(skill_ids)
+    assert snapshot["skills_missing_ids"] == []
+    assert snapshot["skills_missing_mcp_ids"] == []

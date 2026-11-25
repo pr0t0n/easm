@@ -376,8 +376,23 @@ def deterministic_verdict(dossier: dict[str, Any]) -> dict[str, Any]:
         return {"verdict": "not_applicable", "reason_code": "cve_version_not_affected", "confidence": 0.98}
     if status == "refuted":
         return {"verdict": "refuted", "reason_code": "explicit_negative_observation", "confidence": 0.95}
+    # Vereditos terminais já produzidos pelo consumo de uma validation wire
+    # (sinal passivo comparado, intersticial de WAF, guardrail, observação
+    # informacional) são autoridade — o re-ciclo pós-wire não pode reabrir
+    # o finding para candidate (loop observado no scan #18).
+    if status == "not_applicable":
+        # Só o fecho terminal de wire seta not_applicable aqui (observação
+        # informacional) — reason preservada para não virar falso positivo
+        # na projeção (is_false_positive exclui reason informational*).
+        return {"verdict": "not_applicable", "reason_code": "informational_observation", "confidence": 0.9}
+    if status == "needs_human_review":
+        return {"verdict": "needs_human_review", "reason_code": "wire_terminal_guardrail", "confidence": 0.9}
     if status == "confirmed" and bool(promotion.get("can_promote")) and not contradictions:
         return {"verdict": "confirmed", "reason_code": "positive_reproduction", "confidence": 0.98}
+    if status == "confirmed":
+        # Confirmação via comparação de sinal da wire (passive_reprobe etc.) —
+        # não exige proof pack de exploit, que só se aplica a famílias ativas.
+        return {"verdict": "confirmed", "reason_code": "wire_positive_reproduction", "confidence": 0.9}
     # Inventário passivo de CDN/WAF (Shodan, Censys) não requer identidade autenticada
     # para validar — os dados de porta/banner já são a evidência. Bloquear aqui geraria
     # um falso "blocked" em findings como "portas Cloudflare" que são informacionais.
@@ -551,15 +566,16 @@ def _default_action(dossier: dict[str, Any], decision: dict[str, Any]) -> dict[s
             details,
         )
         spec = FAMILY_VALIDATORS.get(cand_family or "")
-        if spec and spec.get("validator") == "passive_reprobe":
+        if spec:
+            # Qualquer família do catálogo é observação passiva: o validator pode
+            # ser "passive_reprobe" genérico ou o nome da ferramenta de re-probe
+            # (security_headers→nuclei-headers, exposed_files→nuclei-exposure).
+            # Sem este ramo, essas famílias caíam em run_family_validator com o
+            # classificador genérico de PoC — que nunca confirma observação
+            # passiva e deixava o finding em candidate para sempre (scan #18).
+            action_id = "osint_corroboration" if spec.get("validator") == "osint_corroboration" else "passive_reprobe"
             return {
-                "action_id": "passive_reprobe",
-                "target_ref": str((dossier.get("target") or {}).get("target_ref") or ""),
-                "input_bindings": {"candidate_family": cand_family},
-            }
-        if spec and spec.get("validator") == "osint_corroboration":
-            return {
-                "action_id": "osint_corroboration",
+                "action_id": action_id,
                 "target_ref": str((dossier.get("target") or {}).get("target_ref") or ""),
                 "input_bindings": {"candidate_family": cand_family},
             }
@@ -1024,10 +1040,25 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
     # baseline-vs-exploit deles (scan #2: 11 info → blocked) é categoria
     # errada. Veredito not_applicable/informational, respeitando vereditos
     # terminais já produzidos pelo gate determinístico.
+    # EXCEÇÃO: porta tcpwrapped/inconclusiva NÃO é informacional fechada —
+    # o nmap não distinguiu o serviço; o fecho honesto é o probe RAW (nc -z)
+    # via wire passiva antes de qualquer veredito (diretiva do operador).
+    _raw_tcp_probe_pending = False
+    if str(getattr(finding, "severity", "") or "").lower() == "info":
+        try:
+            from app.services.candidate_validators import needs_nc_probe
+
+            _raw_tcp_probe_pending = needs_nc_probe(
+                str(getattr(finding, "title", "") or ""),
+                dict(getattr(finding, "details", None) or {}),
+            )
+        except Exception:
+            _raw_tcp_probe_pending = False
     if (
         str(getattr(finding, "severity", "") or "").lower() == "info"
         and decision["verdict"] not in {"confirmed", "refuted", "not_applicable"}
         and not (decision["verdict"] == "blocked" and decision["reason_code"] == "scope_blocked")
+        and not _raw_tcp_probe_pending
     ):
         informational = FindingAdjudication(
             scan_job_id=job.id,
@@ -1072,7 +1103,7 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
 
     if cycle > MAX_CYCLES_PER_FINDING:
         if latest is not None:
-            terminal_after_wire = decision["verdict"] in {"confirmed", "refuted", "not_applicable"} or (
+            terminal_after_wire = decision["verdict"] in {"confirmed", "refuted", "not_applicable", "needs_human_review"} or (
                 decision["verdict"] == "blocked" and decision["reason_code"] == "scope_blocked"
             )
             if terminal_after_wire:
@@ -1118,10 +1149,18 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
     model_meta: dict[str, str] = {"reason": "not_needed"}
     if decision["verdict"] == "inconclusive":
         db.flush()
-        db.commit()
+        # O commit intermediário existe para liberar locks durante a chamada
+        # LENTA ao LLM — mas ele rompe a atomicidade do savepoint do chamador
+        # (consume de wire): uma falha depois dele deixava o wire consumido sem
+        # ciclo novo de adjudicação (scan #18: 22 findings presos em candidate).
+        # Sem LLM habilitado, não há razão para commitar no meio da função.
+        _use_llm = bool(getattr(settings, "finding_adjudication_use_ollama", False))
+        if _use_llm:
+            db.commit()
         proposal, model_meta = review_with_llm(dossier)
-        job = db.query(ScanJob).filter(ScanJob.id == job_id).first() or job
-        finding = db.query(Finding).filter(Finding.id == finding_id).first() or finding
+        if _use_llm:
+            job = db.query(ScanJob).filter(ScanJob.id == job_id).first() or job
+            finding = db.query(Finding).filter(Finding.id == finding_id).first() or finding
     adjudication = FindingAdjudication(
         scan_job_id=job.id,
         finding_id=finding.id,
@@ -1151,7 +1190,7 @@ def adjudicate_finding(db: Session, job: Any, finding: Any, *, force: bool = Fal
     db.flush()
 
     wires: list[Any] = []
-    terminal_without_followup = decision["verdict"] in {"confirmed", "refuted", "not_applicable"} or (
+    terminal_without_followup = decision["verdict"] in {"confirmed", "refuted", "not_applicable", "needs_human_review"} or (
         decision["verdict"] == "blocked" and decision["reason_code"] == "scope_blocked"
     )
     if terminal_without_followup:
@@ -1687,6 +1726,105 @@ def classify_validation_wire_result(wire: Any, item: Any, finding: Any) -> dict[
     return base
 
 
+def _terminal_wire_resolution(wire: Any, item: Any, finding: Any, decision: dict[str, Any]) -> dict[str, Any]:
+    """Resolve deterministicamente um decision ainda "candidate" de wire TERMINAL.
+
+    Candidate é estado transitório, nunca o fecho de uma wire que executou com
+    sucesso. A escada honra a fronteira passivo/ativo e o guardrail:
+
+      1. Intersticial de WAF na evidência ORIGINAL → refuted (o "200" era a
+         página de bloqueio — falso positivo clássico de crawler/dirsearch).
+      2. Intersticial de WAF na RE-PROBE de família de path/arquivo → refuted
+         (o path "encontrado" nunca existiu; quem respondeu foi o WAF).
+      3. Família passiva com sinal comparável → confirmed/refuted por
+         signals_match (mesma semântica do passive_reprobe).
+      4. Categoria guardrail (DoS/LFI/SQLi/defacement/destruição) →
+         needs_human_review COM o comando de verificação manual anexado.
+      5. Severidade informacional → not_applicable (observação, não vuln).
+      6. Re-validação exata completada sem reproduzir o sinal → refuted
+         (não reproduzido; timeout/falha nunca chegam aqui — só completed).
+    """
+    from app.services.candidate_validators import (
+        build_human_test_command,
+        extract_passive_signal,
+        guardrail_category,
+        signals_match,
+        waf_interstitial_detected,
+    )
+
+    raw_result = dict(getattr(item, "result", None) or {})
+    reprobe_stdout = str(raw_result.get("stdout_full") or raw_result.get("stdout_preview") or "")
+    details = dict(getattr(finding, "details", None) or {})
+    title = str(getattr(finding, "title", "") or "")
+    tool = str(getattr(finding, "tool", "") or "")
+    action_id = str(getattr(wire, "action_id", "") or "")
+
+    original_blob = " ".join(
+        str(details.get(key) or "")
+        for key in ("evidence", "response_snippet", "stdout_preview", "body_preview", "http_body_preview")
+    )
+    if waf_interstitial_detected(original_blob):
+        return {
+            "result": "refuted",
+            "reason": "waf_interstitial_in_original_evidence:false_positive",
+            "positive_signal": False,
+            "negative_signal": True,
+            "generic_tool_outcome": decision,
+        }
+
+    waf_on_reprobe = waf_interstitial_detected(reprobe_stdout)
+    sig = extract_passive_signal(title, tool, details)
+    sig_family = str(sig.get("family") or "")
+    sig_has_keys = any(key for key in sig if key != "family")
+
+    if waf_on_reprobe and (sig_family == "exposed_files" or tool.lower() in {"dirsearch", "gospider", "gau", "feroxbuster"}):
+        return {
+            "result": "refuted",
+            "reason": "waf_interstitial_on_reprobe:path_never_exposed",
+            "positive_signal": False,
+            "negative_signal": True,
+            "generic_tool_outcome": decision,
+        }
+
+    if sig_family and sig_has_keys and not waf_on_reprobe:
+        matched, match_reason = signals_match(sig, reprobe_stdout)
+        return {
+            "result": "confirmed" if matched else "refuted",
+            "reason": f"terminal_signal_compare:{match_reason}",
+            "positive_signal": bool(matched),
+            "negative_signal": not matched,
+            "generic_tool_outcome": decision,
+        }
+
+    category = guardrail_category(title, {**details, "tool": tool})
+    if category:
+        return {
+            "result": "needs_human_review",
+            "reason": f"guardrail_blocked_category:{category}",
+            "positive_signal": False,
+            "negative_signal": False,
+            "human_test_command": build_human_test_command(title, tool, details),
+            "generic_tool_outcome": decision,
+        }
+
+    if str(getattr(finding, "severity", "") or "").lower() in {"info", "informational", "none"}:
+        return {
+            "result": "not_applicable",
+            "reason": "informational_observation",
+            "positive_signal": False,
+            "negative_signal": False,
+            "generic_tool_outcome": decision,
+        }
+
+    return {
+        "result": "refuted",
+        "reason": f"{action_id or 'wire'}:not_reproduced_on_completed_revalidation",
+        "positive_signal": False,
+        "negative_signal": True,
+        "generic_tool_outcome": decision,
+    }
+
+
 def consume_validation_wire_result(
     db: Session,
     job: Any,
@@ -1753,6 +1891,14 @@ def consume_validation_wire_result(
             decision = {"result": "candidate", "reason": f"repeat_original_probe_item_{status}"}
     else:
         decision = classify_validation_wire_result(wire, item, finding)
+    if (
+        finding is not None
+        and str(decision.get("result") or "") == "candidate"
+        and status in {"completed", "done"}
+    ):
+        # Wire executou com sucesso mas o classificador não extraiu prova —
+        # resolve deterministicamente (candidate nunca é estado terminal).
+        decision = _terminal_wire_resolution(wire, item, finding, decision)
     wire.status = "completed" if status in {"completed", "done"} else "failed"
     wire.completed_at = datetime.now()
     wire.result_summary = {
@@ -1792,9 +1938,10 @@ def consume_validation_wire_result(
     })
     details["reproduction"] = reproduction
     details["poc_outcome"] = decision
-    if str(decision.get("result") or "") in {"confirmed", "refuted"}:
-        finding.verification_status = str(decision["result"])
-        finding.is_false_positive = decision["result"] == "refuted"
+    outcome = str(decision.get("result") or "")
+    if outcome in {"confirmed", "refuted"}:
+        finding.verification_status = outcome
+        finding.is_false_positive = outcome == "refuted"
         try:
             from app.services.exploitation_evidence import persist_p21_validation_record
 
@@ -1803,12 +1950,19 @@ def consume_validation_wire_result(
                 job,
                 finding,
                 item,
-                confirmed=decision["result"] == "confirmed",
+                confirmed=outcome == "confirmed",
             )
             details["p21_validation_record"] = validation_record
             details["proof_pack_missing"] = False
         except Exception:
             logger.warning("wire proof-pack persistence failed wire=%s item=%s", wire.id, item.id, exc_info=True)
+    elif outcome in {"not_applicable", "needs_human_review"}:
+        # Fechos determinísticos da resolução terminal de wire: observação
+        # informacional (não é FP) e guardrail (sempre com comando manual).
+        finding.verification_status = outcome
+        finding.is_false_positive = False
+        if outcome == "needs_human_review" and decision.get("human_test_command"):
+            details["human_test_command"] = str(decision["human_test_command"])
     finding.details = details
     db.add(finding)
     if wire.action_id == "collect_full_artifact" and wire.status == "completed":
