@@ -12,6 +12,7 @@ causes scan instability.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import json
 import socket
@@ -21,6 +22,46 @@ from urllib.parse import urlparse
 
 
 PROXY_ENV_KEYS = ("KALI_OUTBOUND_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy")
+
+
+def _target_hosts(argv: list[str]) -> list[str]:
+    """Hosts dos alvos do comando httpx (-u/--url ou argumento posicional URL)."""
+    hosts: list[str] = []
+    skip_next = False
+    for index, part in enumerate(argv):
+        if skip_next:
+            skip_next = False
+            continue
+        if part in {"-u", "--url", "-target", "--target"} and index + 1 < len(argv):
+            hosts.append(argv[index + 1])
+            skip_next = True
+            continue
+        if "://" in str(part):
+            hosts.append(str(part))
+    result: list[str] = []
+    for value in hosts:
+        host = urlparse(value if "://" in value else f"http://{value}").hostname or ""
+        if host:
+            result.append(host)
+    return result
+
+
+def _is_internal_host(host: str) -> bool:
+    """Alvo interno/lab: IP privado/loopback/reservado ou nome só resolvível
+    via DNS interno (docker). Proxy de egress externo nunca alcança esses
+    alvos — injetá-lo transforma alvo vivo em 'runner_connectivity_blocked'
+    (scan #21: httpx via proxy contra juiceshop.easm.local drenou 85 itens)."""
+    try:
+        ip = ipaddress.ip_address(socket.gethostbyname(host))
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved)
+    except (OSError, ValueError):
+        # nome não resolve em DNS público -> provável alvo interno/docker
+        return True
+
+
+def _bypass_proxy_for_targets(argv: list[str]) -> bool:
+    hosts = _target_hosts(argv)
+    return bool(hosts) and all(_is_internal_host(host) for host in hosts)
 
 
 def _selected_proxy() -> str:
@@ -120,6 +161,14 @@ def main() -> int:
     argv = ["/opt/tools/bin/httpx", *sys.argv[1:]]
     env = None
     if proxy and "-proxy" not in argv and "--proxy" not in argv:
+        if _bypass_proxy_for_targets(argv):
+            env = _proxy_clean_env()
+            print(
+                f"httpx_proxy_wrapper proxy_bypassed reason=internal_target proxy={proxy}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return subprocess.call(argv, env=env)
         reachable, reason = _proxy_reachable(proxy)
         if reachable:
             argv.extend(["-proxy", proxy])

@@ -815,10 +815,38 @@ def _inject_outbound_proxy(argv: list[str], env_vars: dict[str, str], tool: str)
         return argv
     if _argv_proxy_value(argv):
         return argv
+    if _argv_targets_internal(argv):
+        return argv
     proxy = _outbound_proxy_value(env_vars)
     if not proxy or not _proxy_connectable(proxy):
         return argv
     return [*argv, "--proxy", proxy]
+
+
+def _argv_targets_internal(argv: list[str]) -> bool:
+    """Alvo interno/lab (IP privado/loopback ou nome docker-only): proxy de
+    egress externo nunca o alcança — injetá-lo derruba probes válidos
+    (scan #21: wafw00f/httpx via proxy contra juiceshop.easm.local)."""
+    import ipaddress
+
+    hosts: list[str] = []
+    for part in argv:
+        text = str(part or "")
+        if "://" not in text:
+            continue
+        host = urlparse(text).hostname or ""
+        if host:
+            hosts.append(host)
+    if not hosts:
+        return False
+    for host in hosts:
+        try:
+            ip = ipaddress.ip_address(socket.gethostbyname(host))
+            if not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved):
+                return False
+        except (OSError, ValueError):
+            continue  # nome docker-only -> interno
+    return True
 
 
 def _redact_secrets_from_command(command: str, auth_headers: dict[str, str] | None) -> str:

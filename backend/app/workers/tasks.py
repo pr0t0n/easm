@@ -7718,53 +7718,62 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
             try:
                 from app.services.scan_work_queue import record_recon_work_item_evidence as _record_recon_evidence
                 from app.services.recon_observability import emit_recon_event as _emit_recon_event
+                from app.db.session import SessionLocal as _FoldSession
 
-                # Qualification state is a shared JSON document. Acquire this
-                # immediately before the fold (after feedback commits/rollbacks)
-                # so concurrent P02/P06 pollers cannot overwrite each other's
-                # per-target evidence.
-                job = (
-                    db.query(ScanJob)
-                    .filter(ScanJob.id == item.scan_job_id)
-                    .with_for_update()
-                    .first()
-                )
-                _evidence_summary = _record_recon_evidence(job, item)
-                if _evidence_summary:
-                    _emit_recon_event(
-                        db,
-                        job.id,
-                        "qualification_evidence_folded",
-                        level=(
-                            "INFO"
-                            if int(_evidence_summary.get("covered_targets") or 0) > 0
-                            else "WARNING"
-                        ),
-                        **_evidence_summary,
+                # Sessão dedicada: polls longos derrubam a transação principal
+                # (Postgres idle-in-transaction timeout). Sem isolamento o fold
+                # morria com InFailedSqlTransaction e o gate P06 nunca abria —
+                # 85 itens drenados no scan #21, gate travado no #22.
+                _fold_db = _FoldSession()
+                try:
+                    # Qualification state is a shared JSON document. Acquire the
+                    # row lock immediately so concurrent P02/P06 pollers cannot
+                    # overwrite each other's per-target evidence.
+                    _f_job = (
+                        _fold_db.query(ScanJob)
+                        .filter(ScanJob.id == item.scan_job_id)
+                        .with_for_update()
+                        .first()
                     )
-                    _item_meta_recon = dict(item.item_metadata or {})
-                    if (
-                        item.phase_id == "P06"
-                        and _item_meta_recon.get("source") == "p02_open_port_origin"
-                        and int(_evidence_summary.get("qualified_targets") or 0) > 0
-                    ):
-                        from app.services.scan_work_queue import enqueue_scan_work_items as _enqueue_origin_matrix
-
-                        _origin_seed = _enqueue_origin_matrix(
-                            db,
-                            job,
-                            [str(item.target)],
-                            source="p06_nonstandard_origin_promoted",
-                        )
+                    _f_item = _fold_db.query(ScanWorkItem).filter(ScanWorkItem.id == item.id).first()
+                    _evidence_summary = _record_recon_evidence(_f_job, _f_item)
+                    if _evidence_summary:
                         _emit_recon_event(
-                            db,
-                            job.id,
-                            "p06_origin_promoted_to_test_matrix",
-                            origin=str(item.target),
-                            work_items_created=int(_origin_seed.get("created") or 0),
-                            work_items_existing=int(_origin_seed.get("existing") or 0),
+                            _fold_db,
+                            _f_job.id,
+                            "qualification_evidence_folded",
+                            level=(
+                                "INFO"
+                                if int(_evidence_summary.get("covered_targets") or 0) > 0
+                                else "WARNING"
+                            ),
+                            **_evidence_summary,
                         )
-                db.flush()
+                        _item_meta_recon = dict(item.item_metadata or {})
+                        if (
+                            item.phase_id == "P06"
+                            and _item_meta_recon.get("source") == "p02_open_port_origin"
+                            and int(_evidence_summary.get("qualified_targets") or 0) > 0
+                        ):
+                            from app.services.scan_work_queue import enqueue_scan_work_items as _enqueue_origin_matrix
+
+                            _origin_seed = _enqueue_origin_matrix(
+                                _fold_db,
+                                _f_job,
+                                [str(item.target)],
+                                source="p06_nonstandard_origin_promoted",
+                            )
+                            _emit_recon_event(
+                                _fold_db,
+                                _f_job.id,
+                                "p06_origin_promoted_to_test_matrix",
+                                origin=str(item.target),
+                                work_items_created=int(_origin_seed.get("created") or 0),
+                                work_items_existing=int(_origin_seed.get("existing") or 0),
+                            )
+                    _fold_db.commit()
+                finally:
+                    _fold_db.close()
             except Exception as _recon_state_err:
                 import logging as _recon_state_log
                 _recon_state_log.getLogger(__name__).warning(
@@ -7798,6 +7807,15 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
         _GATE_PHASES = {"P02", "P06", "P09"}
         if item.phase_id in _GATE_PHASES and item.status in ("completed", "failed", "timeout", "skipped") and job:
             try:
+                # Cura transação abortada (idle-in-transaction kill em poll
+                # longo) E relê state_data com o fold recém-commitado em sessão
+                # dedicada — sem isto o desbloqueio rodava com perfil velho ou
+                # morria com InFailedSqlTransaction (scans #21/#22).
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
+                job = db.query(ScanJob).filter(ScanJob.id == item.scan_job_id).first()
                 from app.services.scan_work_queue import (
                     unblock_phase_items as _unblock,
                     qualified_targets_for_gate as _qualified_gate_targets,

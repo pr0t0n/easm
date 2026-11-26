@@ -1569,6 +1569,39 @@ def _http_observations_from_result(item: ScanWorkItem, targets: list[str]) -> di
                 "cdn": False,
                 "cdn_name": "",
             })
+    # Fallback whatweb: linha "http://alvo [200 OK] Country[..], ..." — a URL é
+    # o primeiro token e o status vem no colchete. Sem isto um whatweb 200 OK
+    # (prova de superfície viva) gerava 0 observações e o gate p06_http_live
+    # ficava refém exclusivo do httpx (scan #21).
+    if tool == "whatweb":
+        import re as _re
+
+        for line in str(result.get("stdout_full") or result.get("stdout_preview") or result.get("stdout") or "").splitlines():
+            match = _re.match(r"\s*(\S+://\S+)\s+\[(\d{3})[^\]]*\]", str(line or ""))
+            if not match:
+                continue
+            url_value, status_value = match.group(1), match.group(2)
+            target = target_by_host.get(_target_host(url_value))
+            if not target:
+                continue
+            parsed_url = urlparse(url_value)
+            scheme = (parsed_url.scheme or "http").lower()
+            observation = {
+                "source": "whatweb",
+                "url": url_value,
+                "final_url": "",
+                "scheme": scheme,
+                "port": parsed_url.port or (443 if scheme == "https" else 80),
+                "status_code": _coerce_int(status_value),
+                "title": "",
+                "content_type": "",
+                "webserver": "",
+                "tech": [],
+                "cdn": False,
+                "cdn_name": "",
+            }
+            if observation["status_code"] is not None and observation not in observations[target]:
+                observations[target].append(observation)
     return observations
 
 
