@@ -9787,6 +9787,28 @@ def get_scan_flow_narrative(
     return build_scan_flow_narrative(db, job)
 
 
+@router.get("/scans/{scan_id}/endpoint-map")
+def get_scan_endpoint_map(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Mapa de endpoints do scan: inventário + status de análise + descobertas
+    (parâmetros, segredos/credenciais, findings) + decisões (work items por
+    fase/ferramenta) + grafo JS→endpoint→credencial→finding para a visão
+    macro no scan, no finding e no relatório."""
+    from app.models.models import ScanJob
+    from app.services.endpoint_map_service import build_endpoint_map
+
+    query = db.query(ScanJob).filter(ScanJob.id == scan_id)
+    if not current_user.is_admin:
+        query = apply_company_scope(query, current_user, ScanJob)
+    job = query.first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan não encontrado")
+    return build_endpoint_map(db, job)
+
+
 @router.post("/scans/{scan_id}/quality-gap-drain")
 def drain_scan_quality_gaps(
     scan_id: int,

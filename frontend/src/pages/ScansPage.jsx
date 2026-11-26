@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import client, { getWsBaseUrl } from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
 import CredentialCaptureModal from "../components/CredentialCaptureModal";
+import EndpointMap from "../components/EndpointMap";
 import LogTerminal from "../components/LogTerminal";
 import { completedWithGapsSummary } from "../lib/reportQuality";
 import { apiCredentialPlan, buildApiScanConfig } from "../lib/apiScan";
@@ -1476,6 +1477,7 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
         {/* fases */}
         <div style={{ flex: 1, overflowY: "auto", padding: "14px 20px" }}>
           <FlowNarrativePanel scan={scan} />
+          <EndpointMap scanId={scan.id} />
           <QualityPanel quality={quality} scan={scan} />
           <ApiScanPanel scan={scan} />
           <BusinessAccessControlPanel quality={quality} scan={scan} />

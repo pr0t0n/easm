@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import client from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
+import EndpointMap from "../components/EndpointMap";
 import ScanSelect from "../components/ScanSelect";
 import DomainsPage from "./DomainsPage";
 import "../styles/dashboard.css";
@@ -256,6 +257,10 @@ export default function VulnerabilitiesPage() {
                 <div className="sk-eyebrow">Observado</div>
                 <p className="report-narrative">{f.observation_summary || "Sem resumo observado para este achado."}</p>
               </section>
+
+              {f.scan_job_id && (
+                <EndpointMap scanId={f.scan_job_id} focusFindingId={f.id} />
+              )}
 
               {apiObs.visible && (
                 <section className="report-section">

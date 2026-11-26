@@ -602,6 +602,106 @@ def _render_quality_gate_html(quality: dict[str, Any]) -> str:
     )
 
 
+def _render_endpoint_map_section(db: "Session", job: Any) -> str:
+    """Seção "Mapa de endpoints e decisões" do relatório: tabela de relações
+    JS → endpoint → variáveis → credenciais → findings, com as decisões
+    (fase/ferramenta:status) tomadas para cada endpoint. Espelha o painel
+    EndpointMap da UI para quem lê apenas o relatório."""
+    from app.services.endpoint_map_service import build_endpoint_map
+
+    emap = build_endpoint_map(db, job)
+    summary = dict(emap.get("summary") or {})
+    endpoints = list(emap.get("endpoints") or [])
+    if not endpoints:
+        return ""
+
+    # credenciais por asset JS, derivadas do grafo (edges js→cred)
+    graph = dict(emap.get("graph") or {})
+    cred_label = {n["id"]: str(n.get("label") or "") for n in graph.get("nodes") or [] if n.get("type") == "credential"}
+    creds_by_js: dict[str, list[str]] = {}
+    for edge in graph.get("edges") or []:
+        if edge.get("kind") == "exposes_secret" and edge.get("to") in cred_label:
+            creds_by_js.setdefault(str(edge.get("from") or ""), []).append(cred_label[edge["to"]])
+
+    def _sev_color(sev: str) -> str:
+        return {"critical": "#c0392b", "high": "#e67e22", "medium": "#f39c12", "low": "#3498db"}.get(sev, "#95a5a6")
+
+    rows: list[str] = []
+    for ep in endpoints[:40]:
+        analysis = dict(ep.get("analysis") or {})
+        decisions = list(analysis.get("decisions") or [])
+        decision_badges = " ".join(
+            '<span style="display:inline-block;font-size:9px;font-family:monospace;border:1px solid '
+            f'{"#27ae60" if d.get("status") in ("completed", "done") else "#bdc3c7"};'
+            f'color:{"#27ae60" if d.get("status") in ("completed", "done") else "#7f8c8d"};'
+            'border-radius:3px;padding:0 4px;margin:1px">'
+            f'{_html.escape(str(d.get("phase_id") or ""))}/{_html.escape(str(d.get("tool") or ""))}:{_html.escape(str(d.get("status") or ""))}</span>'
+            for d in decisions[:10]
+        ) or '<span style="color:#bbb;font-size:10px">—</span>'
+        params = ", ".join(
+            f'{_html.escape(str(p.get("name") or ""))}{" (" + _html.escape(str(p.get("risk_hint"))) + ")" if p.get("risk_hint") else ""}'
+            for p in list(ep.get("parameters") or [])[:8]
+        ) or "—"
+        js_id = ep.get("source_js_asset_id")
+        js_label = _html.escape(str(ep.get("discovered_from") or ""))[:70] if js_id else "—"
+        creds = creds_by_js.get(f"js:{int(js_id)}", []) if js_id else []
+        creds_html = "".join(
+            f'<div style="font-size:10px;color:#c0392b;font-family:monospace">⚠ {_html.escape(label)[:80]}</div>'
+            for label in creds[:4]
+        ) or '<span style="color:#bbb;font-size:10px">—</span>'
+        findings_html = "".join(
+            f'<div style="font-size:10px"><span class="sev-badge" style="background:{_sev_color(str(f.get("severity") or "info"))}">'
+            f'{_html.escape(str(f.get("severity") or "").upper())}</span> '
+            f'{_html.escape(str(f.get("title") or ""))[:90]}</div>'
+            for f in list(ep.get("findings") or [])[:4]
+        ) or '<span style="color:#bbb;font-size:10px">—</span>'
+        tested = analysis.get("tested")
+        headers = analysis.get("has_headers")
+        status_line = (
+            f'<span style="color:{"#27ae60" if tested else "#e67e22"}">{"testado ✓" if tested else "sem execução"}</span> · '
+            f'<span style="color:{"#27ae60" if headers else "#e67e22"}">{"headers ✓" if headers else "headers ✗"}</span>'
+        )
+        rows.append(
+            "<tr>"
+            f'<td style="font-size:10px;word-break:break-all;color:#8b5cf6">{js_label}</td>'
+            f'<td style="font-size:10px;word-break:break-all"><strong>{_html.escape(str(ep.get("method") or "GET"))}</strong> '
+            f'{_html.escape(str(ep.get("url") or ""))[:110]}<br>{status_line}</td>'
+            f'<td style="font-size:10px;font-family:monospace">{params}</td>'
+            f"<td>{creds_html}</td>"
+            f"<td>{findings_html}</td>"
+            f"<td>{decision_badges}</td>"
+            "</tr>"
+        )
+    more_note = (
+        f'<p style="font-size:10px;color:#999;margin-top:6px">+ {len(endpoints) - 40} endpoints adicionais no inventário '
+        "(visão completa na UI, painel do scan).</p>"
+    ) if len(endpoints) > 40 else ""
+
+    return (
+        '<div class="section">'
+        "<h2>🗺️ Mapa de Endpoints — descobertas, análise e decisões</h2>"
+        '<p style="font-size:11px;color:#666;margin-bottom:10px">'
+        f'<strong>{int(summary.get("endpoints") or 0)}</strong> endpoints · '
+        f'<strong>{int(summary.get("tested") or 0)}</strong> testados · '
+        f'<strong>{int(summary.get("with_headers") or 0)}</strong> com headers · '
+        f'<strong>{int(summary.get("parameters") or 0)}</strong> variáveis · '
+        f'<strong style="color:#c0392b">{int(summary.get("credentials") or 0)}</strong> credenciais expostas · '
+        f'<strong>{int(summary.get("findings_linked") or 0)}</strong> findings ligados · '
+        f'<strong>{int(summary.get("decisions") or 0)}</strong> decisões de teste registradas'
+        "</p>"
+        '<table class="findings-table">'
+        "<thead><tr>"
+        '<th style="width:150px">JS de origem</th><th>Endpoint</th>'
+        '<th style="width:130px">Variáveis</th><th style="width:150px">Credenciais</th>'
+        '<th style="width:190px">Findings</th><th style="width:170px">Decisões</th>'
+        "</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody>"
+        "</table>"
+        f"{more_note}"
+        "</div>"
+    )
+
+
 def generate_pentest_report(
     db: "Session",
     scan_id: int,
@@ -1190,6 +1290,13 @@ def generate_pentest_report(
     except Exception:
         quality_html = ""
 
+    # ── Endpoint map (descobertas, análise e decisões por endpoint) ──────────
+    endpoint_map_html = ""
+    try:
+        endpoint_map_html = _render_endpoint_map_section(db, job)
+    except Exception:
+        endpoint_map_html = ""
+
     # ── Kill chain phase coverage HTML ───────────────────────────────────────
     phase_coverage_html = ""
     if phase_coverage:
@@ -1739,6 +1846,9 @@ def generate_pentest_report(
 
   <!-- KILL CHAIN PHASE COVERAGE -->
   {phase_coverage_html}
+
+  <!-- ENDPOINT MAP: descobertas, análise e decisões -->
+  {endpoint_map_html}
 
   <!-- CROWN JEWELS -->
   {crown_jewels_html}
