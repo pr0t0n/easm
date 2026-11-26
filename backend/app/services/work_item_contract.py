@@ -145,6 +145,76 @@ def build_scan_work_item(
     return item
 
 
+def ensure_operator_audit_work_item(
+    db: Session,
+    job: Any,
+    phase_id: str,
+    tool_name: str,
+    target: str,
+    *,
+    status: str,
+    profile: str = "",
+    skill_id: str = "",
+    execution_key: str = "",
+    engine: str = "operator_mcp_direct",
+) -> bool:
+    """Materializa ScanWorkItem de auditoria para execuções do caminho MCP direto.
+
+    Fases executadas via runtime.run_phase / batch MCP (P01/P02 e qualquer fase
+    fora da capacity_work_queue) rodam sem criar ScanWorkItem — sem esta
+    materialização o ledger de trabalho (endpoint-map, quality gate, visão de
+    fases na UI) não mostra evidência de que o recon aconteceu.
+    Get-or-create pela constraint (scan, context, phase, tool, target): se a
+    fila já materializou o item, a fila é autoritativa e nada é alterado.
+    Savepoint isola falhas de corrida para não derrubar a transação chamadora.
+    Retorna True quando uma linha nova foi criada.
+    """
+    target_v = str(target or "")[:500]
+    tool_v = str(tool_name or "").strip().lower()[:120]
+    if not target_v or not tool_v:
+        return False
+    try:
+        existing = (
+            db.query(ScanWorkItem.id)
+            .filter(
+                ScanWorkItem.scan_job_id == job.id,
+                ScanWorkItem.execution_context == "external",
+                ScanWorkItem.phase_id == str(phase_id or "")[:10],
+                ScanWorkItem.tool_name == tool_v,
+                ScanWorkItem.target == target_v,
+            )
+            .first()
+        )
+        if existing:
+            return False
+        terminal = {
+            "success": "completed", "done": "completed", "completed": "completed",
+            "failed": "failed", "error": "failed", "skipped": "skipped",
+        }
+        with db.begin_nested():
+            db.add(build_scan_work_item(
+                scan_job_id=job.id,
+                execution_context="external",
+                phase_id=str(phase_id or "")[:10],
+                target=target_v,
+                tool_name=tool_v,
+                profile=str(profile or "")[:120],
+                status=terminal.get(str(status or "").lower(), "completed"),
+                attempts=1,
+                finished_at=datetime.now(),
+                item_metadata={
+                    "engine": engine,
+                    "execution_key": str(execution_key or ""),
+                    "skill_id": str(skill_id or ""),
+                    "audit_only": True,
+                    "source": "operator_audit",
+                },
+            ))
+        return True
+    except Exception:  # noqa: BLE001 — auditoria nunca derruba o fluxo da fase
+        return False
+
+
 def normalize_scan_work_item_contracts(db: Session, scan_id: int) -> dict[str, int]:
     rows = db.query(ScanWorkItem).filter(ScanWorkItem.scan_job_id == int(scan_id)).all()
     normalized = 0

@@ -7212,6 +7212,31 @@ def scan_report_csv(
     )
 
 
+@router.get("/scans/{scan_id}/subdomains.csv")
+def scan_subdomains_csv(
+    scan_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """CSV do inventário de subdomínios da enumeração P01: todos os descobertos
+    com IP resolvido, ASN (Team Cymru) e status vivo/morto pós-validação DNS."""
+    from app.services.subdomain_inventory import subdomains_csv
+
+    query = db.query(ScanJob).filter(ScanJob.id == scan_id)
+    if not current_user.is_admin:
+        query = apply_company_scope(query, current_user, ScanJob)
+    job = query.first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Scan não encontrado")
+
+    csv_text = subdomains_csv(db, job)
+    return Response(
+        content=csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="scan_{scan_id}_subdomains.csv"'},
+    )
+
+
 @router.post("/findings/{finding_id}/false-positive")
 def mark_false_positive(
     finding_id: int,

@@ -232,4 +232,33 @@ def build_endpoint_map(db: Session, job: ScanJob) -> dict[str, Any]:
     work_items = db.query(ScanWorkItem).filter(ScanWorkItem.scan_job_id == job.id).all()
     result = compose_endpoint_map(endpoints, observations, parameters, js_assets, findings, work_items)
     result["scan_id"] = int(job.id)
+    result["recon"] = _build_recon_summary(job, work_items)
     return result
+
+
+def _build_recon_summary(job: ScanJob, work_items: list[Any]) -> dict[str, Any]:
+    """Resumo do recon P01/P02: quantos subdomínios a enumeração descobriu,
+    quantos estavam vivos após validação DNS e quais ferramentas executaram.
+    Dá visibilidade ao recon que historicamente rodava fora do ledger de fila."""
+    sd = dict(getattr(job, "state_data", None) or {})
+    coverage = dict(sd.get("subdomain_coverage") or {})
+    resolved = {
+        str(h or "").strip().lower().replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+        for h in (list(sd.get("dns_resolved_targets") or []) + list(sd.get("http_live_targets") or []))
+        if str(h or "").strip()
+    }
+    discovered = int(coverage.get("total_discovered") or len(sd.get("lista_ativos") or []) or 0)
+    alive = len(resolved) or int(coverage.get("dns_resolved") or 0)
+    dead = int(coverage.get("dns_dead") or 0) or max(0, discovered - alive) if discovered else 0
+    p01_tools = sorted({str(getattr(i, "tool_name", "") or "") for i in work_items if str(getattr(i, "phase_id", "")) == "P01"})
+    p02_tools = sorted({str(getattr(i, "tool_name", "") or "") for i in work_items if str(getattr(i, "phase_id", "")) == "P02"})
+    return {
+        "subdomains_discovered": discovered,
+        "subdomains_alive": alive,
+        "subdomains_dead": dead,
+        "alive_hosts": sorted(resolved)[:50],
+        "p01_tools": p01_tools,
+        "p02_tools": p02_tools,
+        "p01_executions": sum(1 for i in work_items if str(getattr(i, "phase_id", "")) == "P01"),
+        "p02_executions": sum(1 for i in work_items if str(getattr(i, "phase_id", "")) == "P02"),
+    }

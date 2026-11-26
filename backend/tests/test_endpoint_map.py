@@ -85,3 +85,34 @@ def test_endpoint_map_grafo_liga_js_endpoint_param_credencial_finding():
     assert ("js:61", "param:88", "declared_in") in edges
     assert ("js:61", "cred:301", "exposes_secret") in edges
     assert ("ep:7514", "finding:302", "finding_on") in edges
+
+
+def test_build_recon_summary_conta_descobertos_vivos_e_ferramentas():
+    from app.services.endpoint_map_service import _build_recon_summary
+
+    job = SimpleNamespace(
+        id=20,
+        state_data={
+            "subdomain_coverage": {"total_discovered": 23102, "dns_resolved": 2, "dns_dead": 23100},
+            "dns_resolved_targets": ["example.com", "www.example.com"],
+            "http_live_targets": ["https://example.com", "https://www.example.com"],
+            "lista_ativos": ["a.example.com"] * 23102,
+        },
+    )
+    work_items = [
+        SimpleNamespace(phase_id="P01", tool_name="subfinder"),
+        SimpleNamespace(phase_id="P01", tool_name="amass"),
+        SimpleNamespace(phase_id="P02", tool_name="naabu"),
+        SimpleNamespace(phase_id="P03", tool_name="ffuf"),
+    ]
+
+    recon = _build_recon_summary(job, work_items)
+
+    assert recon["subdomains_discovered"] == 23102
+    assert recon["subdomains_alive"] == 2
+    assert recon["subdomains_dead"] == 23100
+    assert recon["alive_hosts"] == ["example.com", "www.example.com"]
+    assert recon["p01_tools"] == ["amass", "subfinder"]
+    assert recon["p02_tools"] == ["naabu"]
+    assert recon["p01_executions"] == 2
+    assert recon["p02_executions"] == 1

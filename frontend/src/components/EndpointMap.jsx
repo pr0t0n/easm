@@ -156,6 +156,23 @@ function DecisionBadge({ decision }) {
 
 export default function EndpointMap({ scanId, focusFindingId = null }) {
   const [data, setData] = useState(null);
+  const [csvLoading, setCsvLoading] = useState(false);
+
+  const downloadSubdomainsCsv = async () => {
+    if (csvLoading) return;
+    setCsvLoading(true);
+    try {
+      const res = await client.get(`/api/scans/${scanId}/subdomains.csv`, { responseType: "blob", _skipToast: true });
+      const url = URL.createObjectURL(new Blob([res.data], { type: "text/csv" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `scan-${scanId}-subdomains.csv`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch { /* silencioso */ } finally {
+      setCsvLoading(false);
+    }
+  };
 
   useEffect(() => {
     if (!scanId) return undefined;
@@ -198,11 +215,43 @@ export default function EndpointMap({ scanId, focusFindingId = null }) {
 
   if (!data) return null;
   const summary = data.summary || {};
+  const recon = data.recon || null;
   if (!endpoints.length && !focusFindingId) return null;
 
   return (
     <section className="report-section" style={{ marginTop: 10 }}>
       <div className="sk-eyebrow">Mapa de endpoints — descobertas, análise e decisões</div>
+      {recon && (recon.subdomains_discovered > 0 || recon.p01_executions > 0) && (
+        <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", fontSize: 10.5, margin: "6px 0 4px", padding: "6px 10px", borderRadius: 6, background: "var(--surface-soft)", border: "1px solid var(--line)" }}>
+          <span style={{ fontWeight: 700, color: "var(--brand-500)" }}>Recon P01/P02</span>
+          <span style={{ color: "var(--ink-muted)" }}>
+            <strong className="sk-mono" style={{ color: "var(--ink)" }}>{recon.subdomains_discovered}</strong> subdomínios descobertos
+          </span>
+          <span style={{ color: "var(--sev-low-solid)" }}>
+            <strong className="sk-mono">{recon.subdomains_alive}</strong> vivos
+          </span>
+          <span style={{ color: "var(--ink-muted)" }}>
+            <strong className="sk-mono">{recon.subdomains_dead}</strong> mortos (DNS)
+          </span>
+          <span style={{ color: "var(--ink-muted)" }}>
+            enum: <strong className="sk-mono" style={{ color: "var(--ink)" }}>{recon.p01_executions}</strong> execuções
+            {recon.p01_tools?.length > 0 && <> ({recon.p01_tools.slice(0, 8).join(", ")}{recon.p01_tools.length > 8 ? ` +${recon.p01_tools.length - 8}` : ""})</>}
+          </span>
+          {recon.p02_executions > 0 && (
+            <span style={{ color: "var(--ink-muted)" }}>
+              portscan: <strong className="sk-mono" style={{ color: "var(--ink)" }}>{recon.p02_executions}</strong> ({(recon.p02_tools || []).join(", ")})
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={downloadSubdomainsCsv}
+            disabled={csvLoading}
+            style={{ fontSize: 10, border: "1px solid var(--brand-500)", color: "var(--brand-500)", background: "transparent", borderRadius: 4, padding: "1px 8px", cursor: "pointer" }}
+          >
+            {csvLoading ? "gerando…" : "📥 CSV subdomínios"}
+          </button>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 10.5, color: "var(--ink-muted)", margin: "6px 0 10px" }}>
         <span>Endpoints <strong className="sk-mono" style={{ color: "var(--ink)" }}>{summary.endpoints || 0}</strong></span>
         <span>Testados <strong className="sk-mono" style={{ color: "var(--ink)" }}>{summary.tested || 0}</strong></span>

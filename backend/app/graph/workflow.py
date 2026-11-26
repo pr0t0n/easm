@@ -264,7 +264,26 @@ def _sync_step_to_db(state: AgentState, step_label: str) -> None:
                     if "takeover" in str(f.get("title", "")).lower()
                     and str(f.get("severity", "info")).lower() not in ("info", "low")
                 )
-                active_total = max(1, len(lista_ativos) - failed_takeover)
+                # Denominador honesto: depois da validação DNS, o universo
+                # "ativo" é o conjunto resolvido/live — contar a lista bruta da
+                # enumeração (spam de CT logs, ex.: 23k entradas em example.com)
+                # como "não escaneado" distorce a cobertura para ~0%.
+                resolved_hosts = {
+                    str(h or "").strip().lower()
+                    for h in (
+                        list(state.get("dns_resolved_targets") or [])
+                        + list(state.get("http_live_targets") or [])
+                    )
+                    if str(h or "").strip()
+                }
+                resolved_hosts = {
+                    h.replace("https://", "").replace("http://", "").split("/")[0].split(":")[0]
+                    for h in resolved_hosts
+                }
+                if resolved_hosts:
+                    active_total = max(1, len(resolved_hosts))
+                else:
+                    active_total = max(1, len(lista_ativos) - failed_takeover)
                 subdomain_pct = int(round(min(len(scanned_assets), active_total) / active_total * 100))
 
                 # Use phase-ledger progress as the authoritative value.
@@ -304,6 +323,8 @@ def _sync_step_to_db(state: AgentState, step_label: str) -> None:
                     "scanned": len(scanned_assets),
                     "failed_takeover": failed_takeover,
                     "active_total": active_total,
+                    "dns_resolved": len(resolved_hosts),
+                    "dns_dead": max(0, len(lista_ativos) - len(resolved_hosts)) if resolved_hosts else 0,
                     "pct": subdomain_pct,
                 }
                 job.state_data = sd

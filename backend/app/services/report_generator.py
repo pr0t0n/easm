@@ -611,9 +611,34 @@ def _render_endpoint_map_section(db: "Session", job: Any) -> str:
 
     emap = build_endpoint_map(db, job)
     summary = dict(emap.get("summary") or {})
+    recon = dict(emap.get("recon") or {})
     endpoints = list(emap.get("endpoints") or [])
-    if not endpoints:
+    if not endpoints and not recon.get("subdomains_discovered"):
         return ""
+
+    recon_html = ""
+    if recon.get("subdomains_discovered") or recon.get("p01_executions"):
+        p01_tools = ", ".join(_html.escape(t) for t in list(recon.get("p01_tools") or [])[:10])
+        if len(list(recon.get("p01_tools") or [])) > 10:
+            p01_tools += f" +{len(list(recon.get('p01_tools') or [])) - 10}"
+        p02_tools = ", ".join(_html.escape(t) for t in list(recon.get("p02_tools") or []))
+        alive_hosts = ", ".join(_html.escape(h) for h in list(recon.get("alive_hosts") or [])[:10])
+        recon_html = (
+            '<div style="background:#f0f7ff;border:1px solid #bfdbfe;border-radius:6px;padding:10px 14px;margin-bottom:12px;font-size:12px;color:#1e3a5f">'
+            '<strong>🔎 Recon P01/P02 — Enumeração de subdomínios e portscan:</strong> '
+            f'<strong>{int(recon.get("subdomains_discovered") or 0)}</strong> subdomínios descobertos · '
+            f'<strong style="color:#15803d">{int(recon.get("subdomains_alive") or 0)} vivos</strong>'
+            f'{(" (" + alive_hosts + ")") if alive_hosts else ""} · '
+            f'{int(recon.get("subdomains_dead") or 0)} mortos (não resolvem DNS — excluídos do escopo ativo)'
+            f'<br><span style="font-size:11px;color:#475569">P01 enumeração: {int(recon.get("p01_executions") or 0)} execuções auditadas'
+            f'{(" — " + p01_tools) if p01_tools else ""} · '
+            f'P02 portscan: {int(recon.get("p02_executions") or 0)} execuções'
+            f'{(" — " + p02_tools) if p02_tools else ""}. '
+            "Testes P03–P21 executados apenas nos hosts vivos validados.</span>"
+            f'<br><a href="/api/scans/{int(job.id)}/subdomains.csv" style="font-size:11px;color:#1d4ed8">'
+            "📥 Baixar CSV completo de subdomínios (subdomain, IP, ASN, status vivo/morto)</a>"
+            "</div>"
+        )
 
     # credenciais por asset JS, derivadas do grafo (edges js→cred)
     graph = dict(emap.get("graph") or {})
@@ -680,6 +705,7 @@ def _render_endpoint_map_section(db: "Session", job: Any) -> str:
     return (
         '<div class="section">'
         "<h2>🗺️ Mapa de Endpoints — descobertas, análise e decisões</h2>"
+        f"{recon_html}"
         '<p style="font-size:11px;color:#666;margin-bottom:10px">'
         f'<strong>{int(summary.get("endpoints") or 0)}</strong> endpoints · '
         f'<strong>{int(summary.get("tested") or 0)}</strong> testados · '

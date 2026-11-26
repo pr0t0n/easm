@@ -3181,6 +3181,36 @@ def _persist_batch_http_inventory(db, job: ScanJob, result: dict[str, Any], targ
     return persisted
 
 
+def _materialize_operator_work_item(
+    db,
+    job: ScanJob,
+    phase_id: str,
+    tool_name: str,
+    target: str,
+    *,
+    status: str,
+    profile: str = "",
+    skill_id: str = "",
+    execution_key: str = "",
+    engine: str = "operator_mcp_direct",
+) -> None:
+    """Registra ScanWorkItem de auditoria para execuções do caminho MCP direto.
+
+    Fases executadas via runtime.run_phase / _dispatch_batch_phase (P01/P02 e
+    qualquer fase fora da capacity_work_queue) rodam sem criar ScanWorkItem —
+    sem esta materialização o ledger de trabalho (endpoint-map, quality gate,
+    visão de fases na UI) não mostra evidência de que o recon aconteceu.
+    Construção centralizada em work_item_contract.ensure_operator_audit_work_item.
+    """
+    from app.services.work_item_contract import ensure_operator_audit_work_item
+
+    ensure_operator_audit_work_item(
+        db, job, phase_id, tool_name, target,
+        status=status, profile=profile, skill_id=skill_id,
+        execution_key=execution_key, engine=engine,
+    )
+
+
 def _dispatch_batch_phase(
     db,
     job: ScanJob,
@@ -3289,6 +3319,14 @@ def _dispatch_batch_phase(
             target_completed = ledger_status == "completed" and t in covered_targets
             if target_completed:
                 completed_work.add(f"{phase_id}:{t}")
+            _materialize_operator_work_item(
+                db, job, phase_id, batch_profile, t,
+                status="completed" if target_completed else "failed",
+                profile=batch_profile,
+                skill_id=str(execution.get("skill_id") or ""),
+                execution_key=str(execution.get("mcp_execution_id") or ""),
+                engine="operator_mcp_batch",
+            )
             phase_ledgers.append({
                 "phase_id": phase_id,
                 "phase_name": contract.get("name", phase_id),
@@ -4106,6 +4144,10 @@ def run_offensive_operator_scan(
                 )
                 source_v = "backend-local" if backend_v == "backend_local" else "kali-runner"
                 db.add(ScanLog(scan_job_id=job.id, source=source_v, level="INFO", message=log_msg))
+                _materialize_operator_work_item(
+                    db, job, phase_id, tool_name, _effective_target,
+                    status=status_v, profile=profile_v, skill_id=skill_v, execution_key=key_v,
+                )
 
             phase_status = phase_ledger.get("status", "")
             validator_reason = result["validator_decision"].get("reason", "")
