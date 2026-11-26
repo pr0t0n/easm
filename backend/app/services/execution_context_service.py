@@ -549,6 +549,31 @@ def processor_should_run(
     )
     if row is not None:
         return row.status != "completed", row, fingerprint
+    # O inventário muda a cada observação → novo fingerprint → nova linha. As
+    # linhas pending de fingerprints antigos ficam obsoletas NA HORA (seriam
+    # convertidas em blocked_* na terminalização e o painel acusaria
+    # "pré-condição ausente" de processador que já executou — scan #20).
+    stale = (
+        db.query(ProcessorCheckpoint)
+        .filter(
+            ProcessorCheckpoint.scan_job_id == scan.id,
+            ProcessorCheckpoint.execution_context == context_type,
+            ProcessorCheckpoint.processor_name == processor_name,
+            ProcessorCheckpoint.processor_version == processor_version,
+            ProcessorCheckpoint.status == "pending",
+        )
+        .all()
+    )
+    for old in stale:
+        old.status = "superseded"
+        old.updated_at = datetime.now()
+        old.checkpoint_metadata = {
+            **dict(old.checkpoint_metadata or {}),
+            "blocked_reason": "superseded_by_new_fingerprint",
+            "superseded_by_fingerprint": fingerprint,
+            "superseded_at": datetime.now().isoformat(),
+        }
+        db.add(old)
     row = ProcessorCheckpoint(
         scan_job_id=scan.id,
         execution_context=context_type,
@@ -651,6 +676,23 @@ def resolve_stale_pending_processor_checkpoints(db: Session, scan: ScanJob) -> l
     )
     resolved: list[dict[str, str]] = []
     for row in rows:
+        # Se o mesmo processador já completou em outro fingerprint, a linha
+        # pending é obsoleta (inventário evoluiu), não um bloqueio real —
+        # marcar superseded em vez de acusar pré-condição ausente no painel.
+        completed_elsewhere = (
+            db.query(ProcessorCheckpoint.id)
+            .filter(
+                ProcessorCheckpoint.scan_job_id == scan.id,
+                ProcessorCheckpoint.execution_context == getattr(row, "execution_context", None),
+                ProcessorCheckpoint.processor_name == row.processor_name,
+                ProcessorCheckpoint.status == "completed",
+            )
+            .first()
+        )
+        if completed_elsewhere:
+            block_processor_checkpoint(db, row, reason="superseded", operator_action="")
+            resolved.append({"processor": str(row.processor_name or ""), "reason": "superseded_by_newer_run"})
+            continue
         reason, action = PROCESSOR_BLOCK_REASONS.get(
             str(row.processor_name or ""), _DEFAULT_PROCESSOR_BLOCK
         )

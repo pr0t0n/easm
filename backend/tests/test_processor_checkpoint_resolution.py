@@ -49,6 +49,8 @@ def test_resolve_stale_pending_converte_com_razao_por_processador():
     db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [
         bola, smuggling, desconhecido,
     ]
+    # nenhum irmão completed — são bloqueios reais de pré-condição
+    db.query.return_value.filter.return_value.first.return_value = None
 
     resolved = resolve_stale_pending_processor_checkpoints(db, SimpleNamespace(id=17))
 
@@ -80,3 +82,47 @@ def test_processor_block_details_expoe_familia_e_acao():
         "reason": "blocked_missing_auth",
         "operator_action": "fornecer par A/B",
     }]
+
+
+def test_resolve_stale_pending_marca_superseded_quando_ja_existe_completed():
+    """Scan #20: js-analysis/api-probe/business-logic/nosql-probe EXECUTARAM
+    (checkpoints completed), mas o painel mostrava 'blocked precondition
+    absent' das linhas pending de fingerprints antigos do inventário."""
+    pendente = SimpleNamespace(
+        processor_name="js-analysis", execution_context="external",
+        status="pending", checkpoint_metadata={}, updated_at=None,
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value.all.return_value = [pendente]
+    db.query.return_value.filter.return_value.first.return_value = SimpleNamespace(id=999)  # irmão completed
+
+    resolved = resolve_stale_pending_processor_checkpoints(db, SimpleNamespace(id=20))
+
+    assert pendente.status == "superseded"
+    assert pendente.checkpoint_metadata["blocked_reason"] == "superseded"
+    assert resolved == [{"processor": "js-analysis", "reason": "superseded_by_newer_run"}]
+
+
+def test_processor_should_run_supersede_pendings_de_fingerprint_antigo(monkeypatch):
+    """Inventário muda a cada observação → fingerprint novo → a linha pending
+    do fingerprint anterior fica obsoleta na hora, não na terminalização."""
+    import app.services.execution_context_service as ecs
+
+    monkeypatch.setattr(ecs, "context_inventory_fingerprint", lambda db, scan_id, ctx: "fp_novo")
+    stale = SimpleNamespace(
+        scan_job_id=20, execution_context="external", processor_name="js-analysis",
+        processor_version="v2-auth-context", status="pending", checkpoint_metadata={}, updated_at=None,
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value.first.return_value = None  # sem linha p/ fp novo
+    db.query.return_value.filter.return_value.all.return_value = [stale]
+
+    run, row, fp = ecs.processor_should_run(
+        db, SimpleNamespace(id=20),
+        execution_context="external", processor_name="js-analysis", processor_version="v2-auth-context",
+    )
+
+    assert run is True
+    assert fp == "fp_novo"
+    assert stale.status == "superseded"
+    assert stale.checkpoint_metadata["blocked_reason"] == "superseded_by_new_fingerprint"
