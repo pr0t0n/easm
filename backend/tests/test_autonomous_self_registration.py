@@ -38,6 +38,11 @@ def _job():
 
 
 def test_skips_when_already_attempted(monkeypatch):
+    import app.services.auth_session_manager as auth_session_manager_module
+
+    monkeypatch.setattr(
+        auth_session_manager_module, "has_any_valid_session", lambda db, scan: True,
+    )
     calls = []
     monkeypatch.setattr(
         runner, "execute_via_kali", lambda *a, **k: calls.append((a, k)), raising=False,
@@ -48,6 +53,35 @@ def test_skips_when_already_attempted(monkeypatch):
 
     assert result == {"skipped": True, "reason": "already_attempted"}
     assert calls == []
+
+
+def test_reattempts_when_previous_attempt_left_no_valid_session(monkeypatch):
+    """Sessão expirada/revogada no meio do scan (auth-session-revalidate) não
+    pode deixar o restante do pipeline sem identidade — a guarda re-tenta."""
+    import json as _json
+
+    import app.services.auth_session_manager as auth_session_manager_module
+    import app.services.kali_executor as kali_executor_module
+
+    monkeypatch.setattr(
+        auth_session_manager_module, "has_any_valid_session", lambda db, scan: False,
+    )
+    monkeypatch.setattr(
+        auth_session_manager_module, "AuthSessionManager",
+        lambda db, scan: SimpleNamespace(upsert_captured_material=lambda **kw: None),
+    )
+    monkeypatch.setattr(
+        kali_executor_module, "execute_via_kali",
+        lambda tool, target, **k: {
+            "stdout": _json.dumps({"registered": True, "logged_in": True, "auth_token": "tok"})
+        },
+    )
+    job = SimpleNamespace(id=7, state_data={"_self_registration_attempted": True})
+
+    result = runner._ensure_autonomous_self_registration_once(_FakeDb(), job, "http://target.local")
+
+    assert result != {"skipped": True, "reason": "already_attempted"}
+    assert result["self_registered_user_a"]["registered"] is True
 
 
 def test_successful_registration_and_login_persists_two_independent_identities(monkeypatch):

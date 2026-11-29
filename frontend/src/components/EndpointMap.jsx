@@ -140,7 +140,7 @@ function EndpointGraph({ graph }) {
   );
 }
 
-function DecisionBadge({ decision }) {
+export function DecisionBadge({ decision }) {
   const ok = ["completed", "done"].includes(decision.status);
   const color = ok ? "var(--sev-low-solid)" : decision.status === "skipped" ? "var(--canvas-muted)" : "var(--sev-medium-solid)";
   return (
@@ -154,9 +154,40 @@ function DecisionBadge({ decision }) {
   );
 }
 
-export default function EndpointMap({ scanId, focusFindingId = null }) {
-  const [data, setData] = useState(null);
+// Chip de consumo do finding: prova de que o achado alimentou fases
+// posteriores (verifies_finding_id / input_bindings) — "validated" quando um
+// fio concluiu, "wired" quando há fio pendente, "unconsumed" quando o achado
+// nunca foi usado por nenhum work item.
+export function ValidationChip({ finding }) {
+  const wires = Array.isArray(finding.validated_by) ? finding.validated_by : [];
+  const base = { fontSize: 9, borderRadius: 4, padding: "0 5px", whiteSpace: "nowrap", border: "1px solid" };
+  if (finding.validation_state === "validated" && wires.length) {
+    const ok = wires.find((w) => ["completed", "done"].includes(w.status)) || wires[0];
+    return (
+      <span className="sk-mono" title={`validado por ${ok.phase_id}/${ok.tool}`} style={{ ...base, color: "var(--sev-low-solid)", borderColor: "var(--sev-low-border)", background: "var(--sev-low-bg)" }}>
+        ✓ validado · {ok.phase_id}/{ok.tool}
+      </span>
+    );
+  }
+  if (finding.validation_state === "wired" && wires.length) {
+    const w = wires[0];
+    return (
+      <span className="sk-mono" title={`fio de validação pendente: ${w.phase_id}/${w.tool}:${w.status}`} style={{ ...base, color: "var(--sev-info-solid)", borderColor: "var(--sev-info-border)", background: "var(--sev-info-bg)" }}>
+        ⏳ {w.phase_id}/{w.tool}:{w.status}
+      </span>
+    );
+  }
+  return (
+    <span className="sk-mono" title="nenhum work item consumiu este achado" style={{ ...base, color: "var(--ink-muted)", borderColor: "var(--line)", background: "var(--surface-soft)" }}>
+      não consumido
+    </span>
+  );
+}
+
+export default function EndpointMap({ scanId, focusFindingId = null, data: providedData = null }) {
+  const [fetched, setFetched] = useState(null);
   const [csvLoading, setCsvLoading] = useState(false);
+  const data = providedData || fetched;
 
   const downloadSubdomainsCsv = async () => {
     if (csvLoading) return;
@@ -175,18 +206,18 @@ export default function EndpointMap({ scanId, focusFindingId = null }) {
   };
 
   useEffect(() => {
-    if (!scanId) return undefined;
+    if (!scanId || providedData) return undefined;
     let cancelled = false;
     const load = async () => {
       try {
         const { data: payload } = await client.get(`/api/scans/${scanId}/endpoint-map`, { _skipToast: true });
-        if (!cancelled) setData(payload || null);
+        if (!cancelled) setFetched(payload || null);
       } catch { /* silencioso — painel complementar */ }
     };
     load();
     const t = setInterval(load, 12000);
     return () => { cancelled = true; clearInterval(t); };
-  }, [scanId]);
+  }, [scanId, providedData]);
 
   const endpoints = useMemo(() => {
     const rows = Array.isArray(data?.endpoints) ? data.endpoints : [];

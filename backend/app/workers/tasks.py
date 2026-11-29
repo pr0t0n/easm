@@ -963,6 +963,14 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
         if _is_work_item_batch_target(item.target):
             surface_base = str((surface_meta.get("batch_targets") or [job.target_query])[0])
         summary["surface_expansion"] = None
+        # Fecha a transação aberta antes do trecho pesado de rede (fetch de
+        # páginas): o idle_transaction_reaper matava a conexão no meio do
+        # expansion e o postprocessor morria com 'Can't operate on closed'
+        # (scan #22). O retry em sessão fresca continua como backstop.
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
         _nested = getattr(db, "begin_nested", None)
         _ctx = _nested() if callable(_nested) else __import__("contextlib").nullcontext()
         with _ctx:
@@ -1059,6 +1067,56 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
             complete_processor_checkpoint(db, checkpoint_bl, bl_result)
             summary["business_logic_probe"] = bl_result
 
+    # SQLi profunda: prova de mapeamento de schema via SQLMap no Kali (guiada
+    # pelo skill book consolidado — engine primária), com fallback para o probe
+    # python (bypass de login + UNION + schema + own-row) quando o runner não
+    # confirma. O finding sqli_schema_mapped alimenta a tag
+    # database_schema_mapped da cadeia SQL Injection → Database Exfiltration.
+    if item.phase_id in ("P10", "P16") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_sd, checkpoint_sd, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="sqli-deep-probe", processor_version="v1",
+        )
+        if run_sd:
+            from app.services.sqli_exfiltration_proof import run_sqli_exfiltration_proof_for_scan
+
+            checkpoint_sd = _release_processor_transaction(checkpoint_sd)
+            sd_result = run_sqli_exfiltration_proof_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_sd, sd_result)
+            summary["sqli_deep_probe"] = sd_result
+
+    # Execução guiada pelos skill books: para cada família cuja fase PRIMÁRIA
+    # é esta, o PLAYBOOK do livro (validators + prova + evidence bar, seed +
+    # ranking H1) dirige a execução no Kali — nada de estratégia hardcoded.
+    # Famílias com engine/probe dedicado ficam fora (bloco próprio cuida).
+    if item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+        from app.services.family_test_runner import run_family_guided_test
+        from app.services.test_families import families_for_phase
+
+        _dedicated_probe_families = {
+            "sqli", "nosql_injection", "jwt_oauth", "weak_encoding", "bola_bfla",
+            "business_logic", "http_request_smuggling", "user_enum",
+            "type_juggling", "websocket", "prototype_pollution", "recon",
+        }
+        for fam in families_for_phase(item.phase_id, primary_only=True):
+            family_id = str(fam.get("id") or "")
+            if not family_id or family_id in _dedicated_probe_families:
+                continue
+            run_fg, checkpoint_fg, _ = processor_should_run(
+                db, job, execution_context=execution_context,
+                processor_name=f"family-guided:{family_id}", processor_version="v1",
+            )
+            if not run_fg:
+                continue
+            checkpoint_fg = _release_processor_transaction(checkpoint_fg)
+            fg_result = run_family_guided_test(db, job, family_id, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_fg, fg_result)
+            if not fg_result.get("skipped"):
+                summary[f"family_guided_{family_id}"] = fg_result
+
     # NoSQL injection.
     if item.phase_id in ("P09", "P16", "P10") and item.status == "completed":
         state_n = dict(job.state_data or {})
@@ -1078,6 +1136,95 @@ def _run_surface_expansion_postprocessor(db: Session, job: ScanJob, item: Any) -
             nosql_result = run_nosql_for_scan(db, job, execution_context=execution_context)
             complete_processor_checkpoint(db, checkpoint_n, nosql_result)
             summary["nosql_probe"] = nosql_result
+
+    # JWT depth: forja de token (alg=none, tamper, confusão RS256→HS256,
+    # segredo fraco) contra endpoint protegido. Depende de uma sessão JWT
+    # válida (identity_provisioning/auth_config) — sem ela retorna skipped.
+    if item.phase_id in ("P08", "P14") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_jwt, checkpoint_jwt, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="jwt-depth-probe", processor_version="v1",
+        )
+        if run_jwt:
+            from app.services.jwt_depth_probe import run_jwt_depth_for_scan
+
+            checkpoint_jwt = _release_processor_transaction(checkpoint_jwt)
+            jwt_result = run_jwt_depth_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_jwt, jwt_result)
+            summary["jwt_depth_probe"] = jwt_result
+
+    # Win conditions: missões orientadas a objetivo nos fluxos centrais
+    # (login sem credencial, conta admin criada+logada, IDOR cruzado A→B,
+    # pedido com total zerado). Roda tarde (P14/P18) para adjudicar as provas
+    # já produzidas e operar com as sessões provisionadas.
+    if item.phase_id in ("P14", "P18") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_wc, checkpoint_wc, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="win-conditions-probe", processor_version="v1",
+        )
+        if run_wc:
+            from app.services.win_conditions_probe import run_win_conditions_for_scan
+
+            checkpoint_wc = _release_processor_transaction(checkpoint_wc)
+            wc_result = run_win_conditions_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_wc, wc_result)
+            summary["win_conditions_probe"] = wc_result
+
+    # Máquina de estados: replay/skip/race sobre o tráfego observado
+    # (ObservedRequest como roteiro de ataque, não só inventário).
+    if item.phase_id in ("P14", "P18") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_sm, checkpoint_sm, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="state-machine-probe", processor_version="v1",
+        )
+        if run_sm:
+            from app.services.state_machine_probe import run_state_machine_for_scan
+
+            checkpoint_sm = _release_processor_transaction(checkpoint_sm)
+            sm_result = run_state_machine_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_sm, sm_result)
+            summary["state_machine_probe"] = sm_result
+
+    # Síntese de cadeias: cada attack path "proven" (todos os elos confirmados
+    # COM evidência) vira um finding composto com a prova hop a hop — o P20
+    # deixa de emitir só achados isolados por severidade.
+    if item.phase_id in ("P17", "P20") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_ac, checkpoint_ac, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="attack-chain-synthesis", processor_version="v1",
+        )
+        if run_ac:
+            from app.services.attack_chain_synthesis import run_attack_chain_synthesis_for_scan
+
+            checkpoint_ac = _release_processor_transaction(checkpoint_ac)
+            ac_result = run_attack_chain_synthesis_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_ac, ac_result)
+            summary["attack_chain_synthesis"] = ac_result
+
+    # DOM XSS source→sink: consolida as hipóteses do js_analyzer (sink + fonte
+    # controlável) e valida a execução no browser headless via kali.
+    if item.phase_id in ("P12", "P17") and item.status == "completed":
+        from app.services.execution_context_service import processor_should_run, complete_processor_checkpoint
+
+        run_dx, checkpoint_dx, _ = processor_should_run(
+            db, job, execution_context=execution_context,
+            processor_name="dom-xss-probe", processor_version="v1",
+        )
+        if run_dx:
+            from app.services.dom_xss_probe import run_dom_xss_for_scan
+
+            checkpoint_dx = _release_processor_transaction(checkpoint_dx)
+            dx_result = run_dom_xss_for_scan(db, job, execution_context=execution_context)
+            complete_processor_checkpoint(db, checkpoint_dx, dx_result)
+            summary["dom_xss_probe"] = dx_result
 
     # Type juggling em campos de autenticação.
     if item.phase_id in ("P10", "P14", "P16") and item.status == "completed":
@@ -4633,7 +4780,13 @@ def run_scan_postprocessor(
         ))
         db.commit()
 
-        if kind == "multi_identity":
+        if kind == "identity_provisioning":
+            from app.services.offensive_operator_runner import (
+                _ensure_autonomous_self_registration_once,
+            )
+
+            result = _ensure_autonomous_self_registration_once(db, job, target)
+        elif kind == "multi_identity":
             from app.services.multi_identity_tester import run_multi_identity_test
 
             result = run_multi_identity_test(db, job, target)
@@ -4960,7 +5113,7 @@ def dispatch_scan_work_items(
             _gr_targets = sorted(_gr_targets_set)
             for _gate_pid in ("P02", "P06", "P09"):
                 # Is this gate phase fully terminal (and has items)?
-                _gp_query = db.query(_GR_SWI.status, _gr_func.count(_GR_SWI.id)).filter(
+                _gp_query = db.query(_GR_SWI.target, _GR_SWI.status, _GR_SWI.item_metadata, _GR_SWI.last_error).filter(
                     _GR_SWI.scan_job_id == scan_id,
                     _GR_SWI.phase_id == _gate_pid,
                 )
@@ -4968,13 +5121,44 @@ def dispatch_scan_work_items(
                     _gp_query = _gp_query.filter(_GR_SWI.tool_name.in_(["naabu", "nmap"]))
                 elif _gate_pid == "P06":
                     _gp_query = _gp_query.filter(_GR_SWI.tool_name == "httpx")
-                _gp = dict(_gp_query.group_by(_GR_SWI.status).all())
-                _gp_total = sum(_gp.values())
-                if _gp_total == 0:
+                _gp_rows = _gp_query.all()
+                if not _gp_rows:
                     continue
-                _gp_pending = sum(v for k, v in _gp.items() if k not in _GR_TERM)
-                if _gp_pending > 0:
-                    continue  # gate not done yet
+                # Terminalidade POR ALVO: uma onda degradada/morta de um alvo
+                # não pode segurar o gate dos demais (scan #22: 10 itens P09 da
+                # onda sem porta ficaram 'blocked' e, como o teste de gate era
+                # global ao scan, P10-P20 do alvo qualificado ficaram presos até
+                # o drain na finalização). Chaves canônicas sem scheme: o mesmo
+                # alvo aparece como 'host:porta' e 'http://host:porta' em itens
+                # de produtores diferentes (scan #24). Itens 'blocked' por
+                # supervisor_broken_glass estão mortos (nunca rodam) — contam
+                # como terminais para não segurar o gate para sempre.
+                def _gate_terminal(_status: str, _err: str) -> bool:
+                    if _status in _GR_TERM:
+                        return True
+                    return _status == "blocked" and str(_err or "").startswith("supervisor_broken_glass")
+
+                def _canon_t(_t: str) -> str:
+                    return str(_t or "").split("://", 1)[-1].rstrip("/").lower()
+
+                _coverage: dict[str, list[bool]] = {}
+                for _row_target, _row_status, _row_meta, _row_err in _gp_rows:
+                    _row_targets = (
+                        [str(t) for t in (dict(_row_meta or {}).get("batch_targets") or []) if str(t or "")]
+                        if str(_row_target or "").startswith("__batch__")
+                        else [str(_row_target or "")]
+                    )
+                    for _rt in _row_targets:
+                        if _rt:
+                            _coverage.setdefault(_canon_t(_rt), []).append(
+                                _gate_terminal(str(_row_status or ""), str(_row_err or ""))
+                            )
+                _done_targets = [
+                    t for t in _gr_targets
+                    if _coverage.get(_canon_t(t)) and all(_coverage[_canon_t(t)])
+                ]
+                if not _done_targets:
+                    continue  # nenhum alvo com gate totalmente terminal ainda
                 # Are dependents still blocked? (avoid redundant work)
                 _deps = _gr_unlocks.get(_gate_pid, [])
                 if not _deps:
@@ -4997,7 +5181,7 @@ def dispatch_scan_work_items(
                 # that policy and silently stranding business-logic, IDOR and
                 # injection tests. Applicability/evidence contracts make the
                 # per-tool decision after every qualified P09 target is released.
-                _unb_targets = _gr_qualified(job.state_data, _gate_pid, _gr_targets)
+                _unb_targets = _gr_qualified(job.state_data, _gate_pid, _done_targets)
                 if not _unb_targets and _gate_pid in {"P02", "P06"}:
                     continue
                 if _gate_pid == "P09":
@@ -6518,6 +6702,23 @@ def execute_scan_work_item(item_id: int):
             except Exception:
                 _auth_headers = {}
 
+        # Atribuição de parâmetro para fases de injeção (P10–P14): o seed da
+        # fila acontece antes da descoberta de parâmetros, então resolve aqui,
+        # no dispatch — e persiste no metadata. O endpoint-map usa esse campo
+        # para provar que a superfície descoberta está sendo consumida.
+        if item.phase_id in ("P10", "P11", "P12", "P13", "P14") and not _item_meta.get("target_parameter"):
+            try:
+                from app.services.scan_work_queue import resolve_target_parameter_for_item
+                _tp = resolve_target_parameter_for_item(db, item)
+            except Exception:
+                _tp = ""
+            if _tp:
+                _item_meta["target_parameter"] = _tp
+                _tp_bindings = dict(_item_meta.get("input_bindings") or {})
+                _tp_bindings.setdefault("target_parameter", _tp)
+                _item_meta["input_bindings"] = _tp_bindings
+                item.item_metadata = _item_meta
+
         execution = {
             "mcp_request_id": f"wi-{item.id}",
             "phase_id": item.phase_id,
@@ -7774,6 +7975,15 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                     _fold_db.commit()
                 finally:
                     _fold_db.close()
+                # A sessão principal ainda segura um snapshot velho do
+                # state_data; sem expirar, qualquer commit posterior neste
+                # poll sobrescreve o fold recém-persistido (scan #23:
+                # preflight.targets={} apesar do fold → P02 não qualificou →
+                # drain órfão de 92 itens no início do scan).
+                try:
+                    db.expire(job, ["state_data"])
+                except Exception:
+                    pass
             except Exception as _recon_state_err:
                 import logging as _recon_state_log
                 _recon_state_log.getLogger(__name__).warning(
@@ -7838,6 +8048,9 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                             _SWI_gate.scan_job_id == job.id,
                             _SWI_gate.phase_id == item.phase_id,
                             ~_SWI_gate.status.in_(list(_TERM_GATE)),
+                            # Item 'blocked' por supervisor_broken_glass está morto
+                            # (nunca roda) — não pode segurar o gate para sempre.
+                            ~((_SWI_gate.status == "blocked") & (_SWI_gate.last_error.like("supervisor_broken_glass%"))),
                             _SWI_gate.id != item.id,  # exclude the just-finished item
                         )
                     )
@@ -7846,9 +8059,31 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                     elif item.phase_id == "P06":
                         _still_q = _still_q.filter(_SWI_gate.tool_name == "httpx")
                     if not _is_batch_gate:
-                        # Individual item: only check same target
-                        _still_q = _still_q.filter(_SWI_gate.target == item.target)
-                    _still_pending_gate = _still_q.scalar() or 0
+                        # Individual item: only check same target (com variantes
+                        # de scheme — produtores semeiam 'host:porta' e
+                        # 'http://host:porta' para o mesmo alvo, scan #24).
+                        from app.services.scan_work_queue import _target_variants_for_match as _tvm_gate
+                        _still_q = _still_q.filter(_SWI_gate.target.in_(_tvm_gate(item.target)))
+                        _still_pending_gate = _still_q.scalar() or 0
+                    else:
+                        # Batch: pendência contada POR ALVO — itens não-terminais
+                        # de outra onda/alvo não seguram o gate deste (scan #22:
+                        # onda degradada sem porta travou o gate do alvo bom).
+                        # Comparação em forma canônica (sem scheme) pelos mesmos
+                        # motivos do match por variantes acima.
+                        def _canon_gt(_t: str) -> str:
+                            return str(_t or "").split("://", 1)[-1].rstrip("/").lower()
+
+                        _gate_set = {_canon_gt(t) for t in _gate_targets if str(t or "")}
+                        _still_pending_gate = 0
+                        for _pt, _pm in _still_q.with_entities(_SWI_gate.target, _SWI_gate.item_metadata).all():
+                            _pt_targets = (
+                                [str(t) for t in (dict(_pm or {}).get("batch_targets") or []) if str(t or "")]
+                                if str(_pt or "").startswith("__batch__")
+                                else [str(_pt or "")]
+                            )
+                            if _gate_set & {_canon_gt(t) for t in _pt_targets}:
+                                _still_pending_gate += 1
 
                     if _still_pending_gate == 0:
                         # All gate items done → unblock dependents
@@ -8023,6 +8258,26 @@ def poll_scan_work_item(item_id: int, _poll_token: str | None = None):
                 )
             except Exception:
                 pass
+
+        # ── Identidades descartáveis: provisionar sessão autenticada CEDO ─────
+        # O hook do offensive_operator_runner (P08) só roda no caminho da
+        # missão LangGraph — scans dirigidos pela fila de work items nunca o
+        # alcançam, e todo o ecossistema autenticado (bola_probe, nosql_probe,
+        # business_logic_test, user_enum_probe...) lê ScanAuthSession via
+        # AuthSessionManager. Disparado na conclusão da descoberta de endpoints
+        # (P03/P08), antes das fases que consomem sessão; idempotente via
+        # ledger do postprocessor + guarda _self_registration_attempted.
+        if item.status == "completed" and job and item.phase_id in ("P03", "P08") and item.target and not _is_work_item_batch_target(item.target):
+            try:
+                _schedule_scan_postprocessor(
+                    job.id, item.id, "identity_provisioning", item.target,
+                    queue="worker.unit.reporting",
+                    db=db,
+                )
+            except Exception as _idp_err:
+                import logging as _idplog
+
+                _idplog.getLogger(__name__).debug("identity_provisioning schedule failed: %s", _idp_err)
 
         # ── L4: Multi-identity BOLA/BFLA tester ────────────────────────────────
         # Run after web app scanning phases complete for targets with auth endpoints
@@ -8987,8 +9242,15 @@ def create_github_hackerone_learning_task(
     min_per_skill: int = 150,
     max_created: int = 10_000,
     purge_source: bool = True,
+    auto_approve: bool = True,
 ):
-    """Seed accepted operational learnings from public GitHub HackerOne indexes."""
+    """Seed accepted operational learnings from public GitHub HackerOne indexes.
+
+    auto_approve=True (padrão): aprova os relatórios em bulk e consolida tudo
+    nos livros por família (skill_book) — um aprendizado concentrado por skill,
+    sem as milhares de linhas raw. Com False, mantém o fluxo legado (linhas
+    pendentes aguardando revisão humana).
+    """
     import importlib.util
     from pathlib import Path
     from app.graph.mission import PENTEST_PHASES
@@ -9016,13 +9278,37 @@ def create_github_hackerone_learning_task(
         mcp_ingested = 0
         mcp_url = str(settings.mcp_server_url or "http://mcp_server:3000").rstrip("/")
         mcp_purged = crawler._purge_mcp_source(mcp_url) if purge_source else 0
-        mcp_ingested = crawler._ingest_mcp_bulk(created, mcp_url)
+        auto_approved = 0
+        book_stats: dict[str, Any] = {}
+        if auto_approve:
+            from app.models.models import User as _User
+            from app.models.models import VulnerabilityLearning as _VL
+            from app.services.skill_book_service import (
+                SOURCE_KIND_BOOK,
+                auto_approve_h1_crawler_learnings,
+                consolidate_h1_crawler_learnings,
+            )
+
+            owner = db.query(_User).filter(_User.id == owner_id).first() or crawler._owner(db, owner_id)
+            auto_approved = auto_approve_h1_crawler_learnings(db, owner)
+            book_stats = consolidate_h1_crawler_learnings(db, owner)
+            books = (
+                db.query(_VL)
+                .filter(_VL.source_kind == SOURCE_KIND_BOOK)
+                .all()
+            )
+            mcp_ingested = crawler._ingest_mcp_bulk(books, mcp_url)
+        else:
+            mcp_ingested = crawler._ingest_mcp_bulk(created, mcp_url)
         after_phase, after_skill = crawler._counts(db)
         return {
             "success": True,
             "reports_crawled": len(reports),
             "purged": purged,
             "created": len(created),
+            "auto_approve": bool(auto_approve),
+            "auto_approved": auto_approved,
+            "skill_books": book_stats,
             "mcp_ingested": mcp_ingested,
             "mcp_purged": mcp_purged,
             "max_created": int(max_created or 10_000),

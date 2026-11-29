@@ -1867,7 +1867,19 @@ def _ensure_autonomous_self_registration_once(db, job: ScanJob, target: str) -> 
     no target-specific field names or endpoints assumed correct in advance)."""
     state = dict(job.state_data or {})
     if state.get("_self_registration_attempted"):
-        return {"skipped": True, "reason": "already_attempted"}
+        from app.services.auth_session_manager import has_any_valid_session
+
+        if has_any_valid_session(db, job):
+            return {"skipped": True, "reason": "already_attempted"}
+        # Tentativa anterior não deixou nenhuma sessão válida (falha ou
+        # sessão expirada/revogada no meio do scan — ver celery-beat
+        # auth-session-revalidate): re-provisionar em vez de desistir.
+        db.add(ScanLog(
+            scan_job_id=job.id,
+            source="offensive-operator",
+            level="INFO",
+            message="autonomous_self_registration_reattempt reason=no_valid_session",
+        ))
     state["_self_registration_attempted"] = True
     job.state_data = state
     db.commit()

@@ -203,7 +203,15 @@ def promote_httpx_results_to_test_queue(
     new_hosts = [host for host in confirmed_hosts if host not in expanded]
     seed = {"created": 0, "existing": 0, "skipped": 0}
     if new_hosts:
-        seed = enqueue_scan_work_items(db, job, new_hosts, source="httpx_scope_validated_endpoint")
+        # Semeia com a URL completa (scheme://host:porta) — semear o host cru
+        # perde a porta explícita e as sondas batem em 80/443 onde não há
+        # serviço (scan #22: onda degradada de requalificação P06 em
+        # juiceshop.easm.local sem :3000 derrubou o gate do alvo bom).
+        seed_targets = [
+            next((u for u in urls if _host_of(u) == host), host)
+            for host in new_hosts
+        ]
+        seed = enqueue_scan_work_items(db, job, seed_targets, source="httpx_scope_validated_endpoint")
         expanded.update(new_hosts)
         state = dict(job.state_data or state)
         state["expanded_targets"] = sorted(expanded)

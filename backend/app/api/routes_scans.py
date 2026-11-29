@@ -3479,6 +3479,12 @@ def delete_scan(scan_id: int, db: Session = Depends(get_db), current_user: User 
     # captured browser/replay traffic 500s here with a ForeignKeyViolation.
     db.query(BasJob).filter(BasJob.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(ObservedRequest).filter(ObservedRequest.scan_job_id == scan_id).delete(synchronize_session=False)
+    # JevDecision e ScanValidationMetrics (orquestrador de qualidade) também têm
+    # FK NO ACTION para scan_jobs e foram adicionadas depois deste endpoint —
+    # reset_operational_scans já limpa ambas; delete_scan precisa do mesmo
+    # tratamento ou qualquer scan com decisão JEV 500 com ForeignKeyViolation.
+    db.query(JevDecision).filter(JevDecision.scan_job_id == scan_id).delete(synchronize_session=False)
+    db.query(ScanValidationMetrics).filter(ScanValidationMetrics.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(OffensiveJsAsset).filter(OffensiveJsAsset.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(OffensiveEndpoint).filter(OffensiveEndpoint.scan_job_id == scan_id).delete(synchronize_session=False)
     db.query(OffensiveService).filter(OffensiveService.scan_job_id == scan_id).delete(synchronize_session=False)

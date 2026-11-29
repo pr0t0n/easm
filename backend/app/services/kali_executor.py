@@ -272,6 +272,7 @@ TOOL_TO_PROFILE: dict[str, str] = {
     "nuclei-cloud": "nuclei_cloud",
     "nuclei-cors": "nuclei_cors",
     "nuclei-headers": "nuclei_headers",
+    "nuclei-clickjacking": "nuclei_clickjacking",
     "nc-probe": "nc_probe",
     "nuclei-race": "nuclei_race",
     "nuclei-takeover": "nuclei_takeover",
@@ -308,6 +309,7 @@ TOOL_TO_PROFILE: dict[str, str] = {
     "dirsearch-api": "dirsearch_api_conventions",
     "dirsearch-api-post": "dirsearch_api_conventions_post",
     "sqlmap": "sqlmap_basic",
+    "sqlmap-schema-enum": "sqlmap_schema_enum",  # enumeração read-only de tabelas — prova da cadeia SQLi→Database Exfiltration
     "dalfox": "dalfox_xss",
     "browser-xss": "browser_xss",  # headless chromium → dispara XSS client-side (DOM)
     "chromium-capture": "chromium_capture",  # CDP: captura requisicoes/storage/cookies p/ analise BL
@@ -315,6 +317,7 @@ TOOL_TO_PROFILE: dict[str, str] = {
     "prompt-injection-probe": "prompt_injection_probe",  # probe generico de prompt injection em chatbots/IA
     "self-register-probe": "self_register_probe",  # auto-registro generico de conta de teste descartavel
     "xss-verification-probe": "xss_verification_probe",  # confirmacao real de XSS via browser CDP
+    "dom-xss-probe": "dom_xss_probe",  # DOM XSS source->sink dirigido no browser (hash/search/postMessage/referrer)
     "finding-disclosure-probe": "finding_disclosure_probe",  # submissao generica de finding via contato/feedback
     "wapiti": "wapiti_scan",
     "wpscan": "wpscan_basic",

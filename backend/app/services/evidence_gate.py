@@ -112,6 +112,46 @@ CONTEXT_SEVERITY_RULES: list[tuple[str, str, str]] = [
 ]
 
 
+# ── P0: prova de impacto obrigatória ─────────────────────────────────────────
+# Probes dedicados que EXECUTAM o exploit e só declaram "confirmed" com
+# evidência objetiva. O gate honra o status declarado por eles — mas só se a
+# evidência demonstrar IMPACTO (dado, token, identidade, estado, execução),
+# nunca "status 200" isolado.
+PROOF_PROBES = {
+    "sqli_deep_probe",
+    "jwt_depth_probe",
+    "nosql_probe",
+    "win_conditions_probe",
+    "state_machine_probe",
+    "attack_chain_synthesis",
+    "bola_probe",
+    "xss_verification_probe",
+    "dom_xss_probe",
+}
+
+_IMPACT_PROOF_RE = re.compile(
+    r"(?i)(emitiu token|token válido|autenticou como|role\s*[=:]\s*'?admin|isadmin|"
+    r"linha da conta|foi lida|hash da senha|schema extraído|\d+ tabelas|registros|"
+    r"leitura cruzada|objeto alheio|conteúdo distinto|"
+    r"pedido fechado|orderconfirmation|total\s*=\s*-?\d|quantidade negativa|"
+    r"disparou alert|execução comprovada|oob callback|"
+    r"forjado aceito|replay aceito|transição impossível|race condition|"
+    r"elo a elo|dados de admin|extração demonstrada|win condition)"
+)
+
+
+def has_impact_proof(finding: dict[str, Any]) -> bool:
+    """A evidência demonstra IMPACTO objetivo (dado/token/identidade/estado/
+    execução), ou só cita status/reflexão? High/critical sem impacto não sai
+    de candidate."""
+    details = dict(finding.get("details") or {})
+    text = " ".join([
+        str(details.get("evidence") or ""),
+        str(finding.get("title") or ""),
+    ])
+    return bool(_IMPACT_PROOF_RE.search(text))
+
+
 def get_verification_status(tool_name: str, finding: dict[str, Any]) -> str:
     """Determina status de verificação inicial de um finding.
 
@@ -174,6 +214,17 @@ def get_verification_status(tool_name: str, finding: dict[str, Any]) -> str:
     # WAF detections: curl-headers, shcheck → candidate (pode ser false positive)
     if tool in ("curl-headers", "shcheck", "wafw00f"):
         return "candidate"
+
+    # Probes dedicados de prova: honra o status declarado, mas high/critical
+    # exige prova de IMPACTO na evidência — sem impacto, demote para candidate
+    # (P0: prova de impacto obrigatória).
+    if tool in PROOF_PROBES:
+        claimed = str(details.get("verification_status") or "candidate")
+        if claimed == "confirmed":
+            severity = str(finding.get("severity") or "").lower()
+            if severity in ("high", "critical") and not has_impact_proof(finding):
+                return "candidate"
+        return claimed
 
     # Default: candidate (precisa verificação)
     return "candidate"

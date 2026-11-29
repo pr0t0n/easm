@@ -18,6 +18,7 @@ const OperationsCenterPage = lazy(() => import("./pages/OperationsCenterPage"));
 const UserManagementPage = lazy(() => import("./pages/UserManagementPage"));
 const AdminLogsPage = lazy(() => import("./pages/AdminLogsPage"));
 const VulnerabilitiesPage = lazy(() => import("./pages/VulnerabilitiesPage"));
+const EndpointMapPage = lazy(() => import("./pages/EndpointMapPage"));
 const AttackSurfacePage = lazy(() => import("./pages/AttackSurfacePage"));
 const AttackGraphPage = lazy(() => import("./pages/AttackGraphPage"));
 const CrownJewelsPage = lazy(() => import("./pages/CrownJewelsPage"));
@@ -112,6 +113,7 @@ export default function App() {
                     <Route path="/evolucao" element={<AttackEvolutionPage />} />
                     <Route path="/targets" element={<Navigate to="/scan" replace />} />
                     <Route path="/achados" element={<VulnerabilitiesPage />} />
+                    <Route path="/achados/mapa" element={<EndpointMapPage />} />
                     <Route path="/vulnerabilidades" element={<Navigate to="/achados" replace />} />
                     <Route path="/superficie" element={<AttackSurfacePage />} />
                     <Route path="/attack-graph" element={<AttackGraphPage />} />

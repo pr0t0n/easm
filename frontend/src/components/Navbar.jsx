@@ -11,6 +11,7 @@ const PAGE_META = {
   "/agendamento":    { eyebrow: "Vulnerability Ops · Schedules", title: "Agendamentos",          sub: "Janelas e cadência de scans recorrentes" },
   "/operacional":    { eyebrow: "Operations · Runtime",       title: "Centro Operacional",       sub: "Fases, agentes, jobs, workers, logs e evolução de ataque" },
   "/achados":        { eyebrow: "Security · Findings",     title: "Finds / Achados",           sub: "Achados priorizados por severidade, FAIR e AGE" },
+  "/achados/mapa":   { eyebrow: "Security · Findings · Map", title: "Mapa do Teste",           sub: "Fluxo das fases P01–P22 e grafo de endpoints, variáveis, credenciais e findings" },
   "/vulnerabilidades": { eyebrow: "Security · Findings",   title: "Finds / Achados",           sub: "Achados priorizados por severidade, FAIR e AGE" },
   "/dominios":       { eyebrow: "Security · Domains",      title: "Domínios",                  sub: "Domínios, subdomínios e achados por scan" },
   "/evolucao":       { eyebrow: "Security · Evolution",      title: "Attack Evolution",          sub: "Trajetória da postura de segurança ao longo do tempo" },

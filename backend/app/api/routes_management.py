@@ -2944,8 +2944,12 @@ def run_github_hackerone_learning_crawler(
     min_per_skill = int(payload.get("min_per_skill") or 150)
     max_created = min(10000, max(1, int(payload.get("max_created") or 10000)))
     purge_source = bool(payload.get("purge_source", True))
+    # auto_approve=True (padrão): relatórios são aprovados automaticamente e
+    # consolidados nos livros por família (1 aprendizado concentrado por skill),
+    # sem fila de revisão e sem milhares de linhas raw.
+    auto_approve = bool(payload.get("auto_approve", True))
     task = create_github_hackerone_learning_task.apply_async(
-        args=(current_user.id, min_per_phase, min_per_skill, max_created, purge_source),
+        args=(current_user.id, min_per_phase, min_per_skill, max_created, purge_source, auto_approve),
         task_id=f"github-h1-learning-{current_user.id}-{int(datetime.now().timestamp()*1000)}",
         queue="worker.unit.reporting",
         countdown=1,
@@ -2955,10 +2959,60 @@ def run_github_hackerone_learning_crawler(
         "status": "processing",
         "message": (
             f"Crawler GitHub/HackerOne iniciado: meta {min_per_skill} por skill, "
-            f"{min_per_phase} por fase, limite {max_created} novos registros."
+            f"{min_per_phase} por fase, limite {max_created} novos registros"
+            + (" com consolidação automática nos skill books." if auto_approve else " (revisão humana).")
         ),
         "summary": vulnerability_learning_summary(db),
     }
+
+
+@router.post("/learning/skill-books/rebuild")
+def rebuild_skill_books_endpoint(
+    payload: dict | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Aprova pendências do crawler H1 e (re)consolida os livros por família."""
+    from app.services.skill_book_service import (
+        auto_approve_h1_crawler_learnings,
+        consolidate_h1_crawler_learnings,
+        list_skill_books,
+    )
+
+    auto_approve = bool((payload or {}).get("auto_approve", True))
+    approved = auto_approve_h1_crawler_learnings(db, current_user) if auto_approve else 0
+    stats = consolidate_h1_crawler_learnings(db, current_user)
+    return {
+        "ok": True,
+        "auto_approved": approved,
+        "consolidation": stats,
+        "books": list_skill_books(db),
+    }
+
+
+@router.get("/learning/skill-books")
+def list_skill_books_endpoint(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.skill_book_service import list_skill_books
+
+    books = list_skill_books(db)
+    return {"books": books, "total": len(books)}
+
+
+@router.get("/learning/skill-books/{family_id}")
+def get_skill_book_endpoint(
+    family_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from app.services.skill_book_service import get_skill_book_markdown
+
+    book = get_skill_book_markdown(db, family_id)
+    if book is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Livro de skill nao encontrado")
+    return book
 
 
 @router.post("/learning/vulnerabilities/bulk-review")

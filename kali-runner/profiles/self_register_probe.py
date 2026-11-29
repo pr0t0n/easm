@@ -64,6 +64,69 @@ _LOGIN_FIELD_SETS = [
     {"username": _EMAIL, "password": _PASSWORD},
 ]
 
+# Apps that gate registration behind a security question (a very common REST
+# convention, e.g. Express/Angular stacks). The question id is discovered via
+# the public questions catalog, never hardcoded.
+_SQ_PATHS = [
+    "/api/SecurityQuestions", "/api/security-questions",
+    "/rest/security-questions", "/api/v1/security-questions",
+]
+_SQ_ANSWER = "scriptkiddo"
+
+
+def _get_json(url: str, timeout: int = 8) -> str | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _find_security_question_id(body: str) -> int | None:
+    try:
+        parsed = json.loads(body)
+    except Exception:  # noqa: BLE001
+        return None
+    candidates = parsed.get("data") if isinstance(parsed, dict) else parsed
+    if not isinstance(candidates, list):
+        return None
+    for entry in candidates:
+        if isinstance(entry, dict):
+            for key in ("id", "questionId", "securityQuestionId"):
+                value = entry.get(key)
+                if isinstance(value, int):
+                    return value
+    return None
+
+
+def _discover_security_question_id(origin: str) -> int | None:
+    for path in _SQ_PATHS:
+        body = _get_json(origin + path)
+        if not body:
+            continue
+        question_id = _find_security_question_id(body)
+        if question_id is not None:
+            return question_id
+    return None
+
+
+def _registration_field_sets(origin: str) -> list[dict]:
+    field_sets = list(_REG_FIELD_SETS)
+    question_id = _discover_security_question_id(origin)
+    if question_id is not None:
+        # Shapes with the security question go FIRST: apps that require it
+        # reject everything else with 400, and apps that don't ignore extras.
+        field_sets.insert(0, {
+            "email": _EMAIL, "password": _PASSWORD, "passwordRepeat": _PASSWORD,
+            "securityQuestion": {"id": question_id, "answer": _SQ_ANSWER},
+        })
+        field_sets.insert(1, {
+            "email": _EMAIL, "password": _PASSWORD, "passwordRepeat": _PASSWORD,
+            "securityQuestion": question_id, "securityAnswer": _SQ_ANSWER,
+        })
+    return field_sets
+
 
 def _post_json(url: str, payload: dict, timeout: int = 10):
     data = json.dumps(payload).encode("utf-8")
@@ -106,7 +169,7 @@ def main() -> None:
 
     reg_result = None
     for path in _REG_PATHS:
-        for fields in _REG_FIELD_SETS:
+        for fields in _registration_field_sets(origin):
             status, body, _ = _post_json(origin + path, fields)
             if status is not None and 200 <= status < 300:
                 reg_result = {"endpoint": origin + path, "fields_used": list(fields.keys()), "status": status}

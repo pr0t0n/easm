@@ -631,6 +631,78 @@ def gate_reason_for_phase(phase_id: str) -> str | None:
     return f"waiting_for:{gate}" if gate else None
 
 
+# Fases cujos itens atuam sobre um PARÂMETRO injetável (P10–P14).
+_PARAMETER_BOUND_PHASES = {"P10", "P11", "P12", "P13", "P14"}
+
+
+def extract_target_parameter(target: str, parameterized_urls: list[str] | None = None) -> str:
+    """Extrai o nome do parâmetro que um work item deve atacar.
+
+    Prioridade: (1) query string do próprio target; (2) URL parametrizada
+    descoberta com o mesmo host+path. Vazio quando não há evidência."""
+    from urllib.parse import parse_qs, urlparse
+
+    raw = str(target or "")
+    if not raw:
+        return ""
+    parsed = urlparse(raw if "://" in raw else "//" + raw)
+    query = parse_qs(parsed.query)
+    if query:
+        return sorted(query.keys())[0]
+    norm = (parsed.hostname or "", parsed.path.rstrip("/"))
+    for url in parameterized_urls or []:
+        other = urlparse(str(url) if "://" in str(url) else "//" + str(url))
+        if (other.hostname or "", other.path.rstrip("/")) != norm:
+            continue
+        other_query = parse_qs(other.query)
+        if other_query:
+            return sorted(other_query.keys())[0]
+    return ""
+
+
+def resolve_target_parameter_for_item(db: Session, item: Any) -> str:
+    """Resolve o target_parameter de um item P10–P14 na hora do dispatch.
+
+    O seed da fila acontece antes das fases de descoberta (P03/P04), então o
+    parâmetro não existia no enqueue — resolve aqui, quando a superfície já
+    foi mapeada. O endpoint-map lê esse campo (metadata.target_parameter) para
+    provar que a informação coletada está REALMENTE sendo usada."""
+    if str(getattr(item, "phase_id", "") or "") not in _PARAMETER_BOUND_PHASES:
+        return ""
+    meta = dict(getattr(item, "item_metadata", None) or {})
+    existing = str(meta.get("target_parameter") or "")
+    if existing:
+        return existing
+    target = str(getattr(item, "target", "") or "")
+    param = extract_target_parameter(target)
+    if param:
+        return param
+    try:
+        from urllib.parse import urlparse
+
+        from app.models.models import OffensiveEndpoint, OffensiveParameter
+
+        def _norm(url: str) -> tuple[str, str]:
+            parsed = urlparse(str(url) if "://" in str(url) else "//" + str(url))
+            return (parsed.hostname or "", parsed.path.rstrip("/"))
+
+        target_norm = _norm(target)
+        rows = (
+            db.query(OffensiveParameter.name, OffensiveEndpoint.url)
+            .join(OffensiveEndpoint, OffensiveParameter.endpoint_id == OffensiveEndpoint.id)
+            .filter(OffensiveParameter.scan_job_id == item.scan_job_id)
+            .order_by(OffensiveParameter.id.asc())
+            .limit(600)
+            .all()
+        )
+        for name, url in rows:
+            if name and _norm(str(url or "")) == target_norm:
+                return str(name)
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
 def apply_phase_tool_metadata(
     metadata: dict[str, Any] | None,
     phase_id: str,
@@ -693,7 +765,17 @@ def _api_scan_base_target(job: ScanJob, state: dict[str, Any], clean_targets: li
             parsed = urlparse(raw if "://" in raw else f"https://{raw}")
             host = str(parsed.hostname or "").strip().lower()
             if host:
-                return f"{parsed.scheme or 'https'}://{host}"
+                # Preserva porta explícita — sem ela o alvo derivado aponta para
+                # 80/443 e as skills API morrem em replan contra um serviço que
+                # não existe (scan #22: 27 api-top20 broken glass em
+                # juiceshop.easm.local sem :3000).
+                try:
+                    port = parsed.port
+                except ValueError:
+                    port = None
+                default_port = 443 if (parsed.scheme or "https") == "https" else 80
+                netloc = f"{host}:{port}" if port and port != default_port else host
+                return f"{parsed.scheme or 'https'}://{netloc}"
         except Exception:
             continue
     return ""
@@ -3122,6 +3204,28 @@ for _ph, _gate in PHASE_GATE.items():
         _GATE_UNLOCKS.setdefault(_gate, []).append(_ph)
 
 
+def _target_variants_for_match(target: str) -> list[str]:
+    """Variantes equivalentes do alvo para casamento de work items.
+
+    Produtores diferentes semeiam o mesmo alvo com e sem scheme
+    ('juiceshop.easm.local:3000' vs 'http://juiceshop.easm.local:3000'); o
+    match exato do gate perdia o desbloqueio (scan #24: 25 itens P10-P20
+    presos com o alvo já qualificado pelo gate P09).
+    """
+    t = str(target or "").strip()
+    if not t or t.startswith("__batch__"):
+        return [t] if t else []
+    variants = {t, t.rstrip("/")}
+    if "://" in t:
+        scheme, rest = t.split("://", 1)
+        rest = rest.rstrip("/")
+        other = "https" if scheme.lower() == "http" else "http"
+        variants.update({rest, f"{other}://{rest}", f"{scheme}://{rest}"})
+    else:
+        variants.update({f"http://{t}", f"https://{t}"})
+    return sorted(v for v in variants if v)
+
+
 def unblock_phase_items(
     db: Session,
     scan_id: int,
@@ -3146,6 +3250,7 @@ def unblock_phase_items(
         return 0
 
     now = datetime.now()
+    match_targets = sorted({v for t in targets for v in _target_variants_for_match(t)})
     # Inclui batch items cujos batch_targets intersectam com os targets dados
     # Para batch: target='__batch__', batch_targets em item_metadata
     rows = (
@@ -3155,7 +3260,7 @@ def unblock_phase_items(
             ScanWorkItem.phase_id.in_(phases_to_unlock),
             ScanWorkItem.status == "blocked",
             or_(
-                ScanWorkItem.target.in_(targets),
+                ScanWorkItem.target.in_(match_targets),
                 ScanWorkItem.target.like("__batch__%"),
             ),
         )
