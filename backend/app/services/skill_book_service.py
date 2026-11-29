@@ -315,7 +315,28 @@ NON_KALI_PROFILES = {
     "report_builder",
 }
 
-PLAYBOOK_SCHEMA_VERSION = 1
+PLAYBOOK_SCHEMA_VERSION = 2
+
+
+def _build_win_conditions(verification: dict[str, Any], evidence_bar: dict[str, Any]) -> dict[str, Any]:
+    """Condições de vitória da família — usadas pelo goal_service para
+    materializar goals de família e pela aceitação quantitativa.
+
+    A parte textual (signal/policy) orienta o planner; a parte mecânica
+    (min_observed_facts / proof_role_required) é checada sem LLM.
+    """
+    strong = [str(item) for item in (evidence_bar.get("strong") or []) if str(item).strip()]
+    weak = [str(item) for item in (evidence_bar.get("weak") or []) if str(item).strip()]
+    return {
+        "signal": str(verification.get("signal") or ""),
+        "method": str(verification.get("method") or ""),
+        "confirming_tools": [str(t) for t in (verification.get("confirming_tools") or [])],
+        "promote_when": strong,
+        "do_not_promote_when": weak,
+        "policy": str(evidence_bar.get("policy") or ""),
+        "min_observed_facts": 1,
+        "proof_role_required": bool(strong),
+    }
 
 
 def _build_family_playbook(family_id: str, book: dict[str, Any]) -> dict[str, Any]:
@@ -388,6 +409,7 @@ def _build_family_playbook(family_id: str, book: dict[str, Any]) -> dict[str, An
         "validators": validators,
         "proof": verification,
         "evidence_bar": dict(pack.get("evidence_bar") or {}),
+        "win_conditions": _build_win_conditions(verification, dict(pack.get("evidence_bar") or {})),
         "payloads": list(pack.get("payloads") or [])[:12],
         "manual_techniques": list(pack.get("manual_techniques") or [])[:12],
         "max_targets": 3,

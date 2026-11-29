@@ -31,6 +31,7 @@ from app.models.models import (
     JevDecision, ScanValidationMetrics,
     EndpointObservation, ProcessorCheckpoint, ScanExecutionContext, ScanStateShard,
     FindingAdjudication, ValidationWire, FindingIntelligenceSnapshot, BasJob, ObservedRequest,
+    ScanGoal, ScanIntent, ScanFact, ScanPlannerTodo, ScanPlannerEvent,
 )
 from app.schemas.scan import LogResponse, ReportResponse, ScanCreate, ScanResponse, ScanStatusResponse, AutonomyResponse
 from app.services.audit_service import log_audit
@@ -3647,6 +3648,34 @@ def reset_operational_scans(db: Session = Depends(get_db), current_user: User = 
             deleted_bas_jobs = (
                 db.query(BasJob)
                 .filter(BasJob.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            # Exploration Layer: events/todos/facts referenciam intents (e
+            # findings); intents referenciam goals. Deletar nesta ordem antes
+            # de findings/scan_jobs para não violar FK.
+            deleted_planner_events = (
+                db.query(ScanPlannerEvent)
+                .filter(ScanPlannerEvent.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_planner_todos = (
+                db.query(ScanPlannerTodo)
+                .filter(ScanPlannerTodo.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_scan_facts = (
+                db.query(ScanFact)
+                .filter(ScanFact.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_scan_intents = (
+                db.query(ScanIntent)
+                .filter(ScanIntent.scan_job_id.in_(resettable_scan_ids))
+                .delete(synchronize_session=False)
+            )
+            deleted_scan_goals = (
+                db.query(ScanGoal)
+                .filter(ScanGoal.scan_job_id.in_(resettable_scan_ids))
                 .delete(synchronize_session=False)
             )
             deleted_observed_requests = (

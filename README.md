@@ -67,6 +67,32 @@ Princípio fundamental: o **cerebro** (LangGraph supervisor) decide *quando* e *
 - Visibilidade continua: progresso, logs, jobs, ferramentas usadas, findings, ratings e workers ficam expostos via API e frontend.
 - Auditoria por scan: cada scan possui `trace_id`, logs, audit trail, execucoes de ferramentas, estado do grafo e evidencias no volume do Kali.
 
+## Exploration Layer (grafo de exploracao estilo ARTEX)
+
+Camada de decisao orientada a descobertas que convive com o pipeline P01-P22 (que permanece intacto). A espinha dorsal do scan e um grafo de exploracao com 5 entidades:
+
+| Entidade | Papel |
+| --- | --- |
+| `ScanGoal` | O que precisa ser provado/coberto. Invariantes mecanicos (ex.: >=80% de cobertura de endpoints, 100% de findings confirmados com evidencia em papel `proof`) + goals de familia materializados por regra mecanica sobre a superficie (GET parametrizado/forms -> sqli/xss/nosqli; /api -> bola_bfla/idor; auth -> auth_bypass/user_enum/jwt_oauth; XML -> xxe; mutantes -> csrf), trazendo `win_conditions` do playbook do skill book. Aceitacao SEMPRE quantitativa e avaliada mecanicamente — o LLM nunca declara goal provado. |
+| `ScanIntent` | Intencao de teste emitida pelo planner (LLM) ou pelo materializador deterministico. Estados ricos: `open/running/done/exhausted/blocked/stopped/paused`. `exhausted` = progresso parcial cortado por budget — sinal de "continue de onde parou" (1 continue permitido), nao fracasso. `blocked` carrega `blocked_reason` estruturado (retry <=2). |
+| `ScanFact` | Descoberta afirmativa ou negativa com confianca tipada: `observed` (saiu de output real — verdade operacional) ou `inferred` (conclusao do planner — rechecavel quando negativo, max 1 recheck; nunca vira verdade permanente). |
+| `ScanPlannerTodo` | Cadeia serial viva entre rodadas: o proximo elo so destrava quando os facts do elo anterior existem (substitui as tags hardcoded de exploit_chain). |
+| `ScanPlannerEvent` | Gatilho COM CONTEUDO (fact novo, intent_done com conclusao, finding persistido) que acorda o planner — nao e polling por fase/tempo. |
+
+O ciclo: **tick minuto a minuto** (`exploration.planner.tick`, fila `platform.control`, Celery beat — sem container novo) agrupa os gatilhos (debounce) -> roda uma rodada do planner -> garante o piso duro via `coverage_materializer` (goal aberto parado ha 2 rodadas => emite intent de cobertura, mesmo com LLM desligado) -> varre intents zumbis (running sem atividade >30min => `exhausted`) -> drena a fronteira de execucao (CAS `open -> running`, dispatch para engines dedicadas/skill book) -> stall detector (rodadas sem fact novo => pivot forcado e, persistindo, gap report honesto em `state_data.exploration.gap_report`).
+
+Controle de admissao mecanico (`admission.py`): dedupe por assinatura `normalize(family_id, surface, method, param)`, regras de estado (mesma assinatura `open/running` => rejeita; `done` => so com delta de mecanismo; `exhausted` => 1 continue; `blocked` => retry <=2), loop detector permanente (mesma assinatura >=3x) e dedupe semantico por embedding (384-dim fastembed, degrade gracioso para assinatura). O LLM propoe; o mecanico dispoe.
+
+Evidencia com papeis (`evidence_roles.py`): todo artefato de um finding recebe papel mecanico `baseline` (comportamento de referencia), `proof` (payload + request/response de exploit), `verification` (reteste confirmado) ou `supporting` (contexto). A verificacao mecanica confere o marcador do payload na resposta de exploit — finding sem papel `proof` e "evidencia limitada" no relatorio.
+
+Flags: `EXPLORATION_PLANNER_ENABLED` (default false — modo deterministico: goals, provas, rechecks e piso de cobertura rodam sem nenhuma chamada LLM), `EXPLORATION_PLANNER_MAX_INTENTS_PER_ROUND` (default 4), `EXPLORATION_PLANNER_MODEL`. Prompt do planner com conteudo do alvo sanitizado via `untrusted_content`.
+
+| Endpoint | O que expoe |
+| --- | --- |
+| `GET /api/exploration/scans/{id}/graph` | grafo completo: goals (com medida), intents, facts, cadeia de todos, eventos, resumo de evidencia |
+| `GET /api/exploration/scans/{id}/endpoint-map` | overlay por endpoint: intents/facts/findings por URL com cobertura (tested/in_flight/proven/untested) e arestas de cadeia serial |
+| Frontend | Mapa de endpoints (`/endpoint-map`) ganha a visao "Exploracao (novo fluxo)" — overlay por endpoint + painel do grafo; Findings (`/vulnerabilidades`) ganha a aba "Exploracao (grafo)" com o mesmo painel |
+
 ## Stack Atual
 
 | Camada | Tecnologia | Responsabilidade |
@@ -789,6 +815,11 @@ Campos relevantes:
 | `ScanAuditLog` | autonomia/execucao | notas, acoes, observacoes, erros | `/api/scans/{id}/autonomy` |
 | `agent_trace_events` | `tracer.py` (emit_trace) | evento de fluxo: from_node, to_node, skill_id, tool_name, capability, status, duration_ms, payload | `/ws/scans/{id}/trace`, `/api/scans/{id}/trace` |
 | `skill_scores` | `tracer.py` (save_skill_score) | pontuacao por skill: library_hits, tool_attempts/successes/failures, findings, efficiency_score, productivity_score | `/api/scans/{id}/trace` |
+| `scan_goals` | exploration: seed/materializacao | objetivos auditaveis com aceitacao quantitativa e win_conditions | `/api/exploration/scans/{id}/graph`, Findings (aba Exploracao) |
+| `scan_intents` | exploration: planner/materializador | intents com estados ricos (done/exhausted/blocked), assinatura e mecanismo | graph + endpoint-map overlay |
+| `scan_facts` | exploration: hooks de findings/proofs | descobertas observed/inferred, negativas rechecaveis | graph, endpoint-map overlay |
+| `scan_planner_todos` | exploration: planner | cadeia serial entre rodadas (depends_on_fact_ids) | graph |
+| `scan_planner_events` | exploration: hooks/executor | gatilhos com conteudo que acordam o planner | graph |
 | Kali job JSON | `kali_runner` | status, comando, stdout/stderr, workdir | `/jobs/{id}`, volume `kali_workspace` |
 
 ## Telas e o que cada uma mostra

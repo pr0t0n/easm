@@ -335,6 +335,36 @@ def run_family_guided_test(
         result["findings_created"] = _persist_guided_findings(
             db, job, playbook, guided, proofs_found, execution_context,
         )
+
+    # ── Exploration Layer: facts observed dos proofs (best-effort) ──────────
+    try:
+        from app.services.exploration.facts import record_fact
+
+        if proofs_found:
+            for proof in proofs_found[:5]:
+                record_fact(
+                    db,
+                    int(job.id),
+                    summary=f"proof {family_id}: {proof.get('template')} em {str(proof.get('matched_at'))[:150]}",
+                    detail=f"validator={proof.get('validator_tool')} command={str(proof.get('command'))[:200]}",
+                    confidence="observed",
+                    negative=False,
+                    family_id=family_id,
+                )
+        elif result.get("validators_run") and all(
+            str(run.get("status")) == "executed" for run in result["validators_run"]
+        ):
+            record_fact(
+                db,
+                int(job.id),
+                summary=f"{family_id}: {len(result['validators_run'])} validators executados sem prova",
+                detail="superfícies=" + str([r.get("target") for r in result["validators_run"]])[:300],
+                confidence="observed",
+                negative=True,
+                family_id=family_id,
+            )
+    except Exception:  # noqa: BLE001
+        pass
     return result
 
 

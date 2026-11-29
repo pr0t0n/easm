@@ -84,6 +84,13 @@ celery.conf.update(
             "schedule": crontab(minute="*"),
             "options": {"queue": PLATFORM_CONTROL_QUEUE, "expires": _MINUTELY_CONTROL_EXPIRES},
         },
+        # Exploration Layer: planner event-driven — gatilhos, piso de cobertura,
+        # zombie sweep e dreno da fronteira de intents.
+        "exploration-planner-tick": {
+            "task": "exploration.planner.tick",
+            "schedule": crontab(minute="*"),
+            "options": {"queue": PLATFORM_CONTROL_QUEUE, "expires": _MINUTELY_CONTROL_EXPIRES},
+        },
         # BAS (Breach & Attack Simulation): dispara BasSchedule devidos.
         "bas-scheduler-tick": {
             "task": "bas_scheduler.tick",

@@ -1,0 +1,308 @@
+"""goals.py — stack híbrida de goals do grafo de exploração.
+
+Dois tipos, ambos auditáveis e com aceitação mecânica (nunca "o LLM acha"):
+
+1. **Invariantes** (``source="invariant"``): verdades do scan inteiro, semeadas
+   no início — ex.: ≥80% dos endpoints cobertos por intents; 100% dos findings
+   confirmados com evidência em papel ``proof``.
+2. **Família** (``source="family"``): materializados por regra mecânica a
+   partir da superfície observada (endpoints/parâmetros). GET parametrizado e
+   forms → sqli/xss; /api → bola_bfla/idor; endpoints de auth →
+   auth_bypass/user_enum/jwt_oauth; XML → xxe; etc. Trazem ``win_conditions``
+   do playbook do skill book — o que separa "probei" de "provei".
+
+``evaluate_goal_acceptance`` é quantitativo: mede contra o grafo (intents,
+facts, findings, evidência) e ``prove_goal`` só fecha o goal se a métrica
+atingir o threshold — com ``evidence_ref`` apontando a prova.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any
+
+from app.models.models import (
+    EXPLORATION_GOAL_SOURCES,
+    Finding,
+    OffensiveEndpoint,
+    OffensiveParameter,
+    ScanFact,
+    ScanGoal,
+    ScanIntent,
+)
+
+logger = logging.getLogger(__name__)
+
+INVARIANT_COVERAGE_THRESHOLD = 80
+INVARIANT_EVIDENCE_THRESHOLD = 100
+
+# Regra mecânica superfície → famílias (não é instrução de teste — só ligação).
+_AUTH_HINTS = ("login", "signin", "sign-in", "auth", "session", "token", "oauth", "jwt", "password", "register", "signup")
+_API_HINTS = ("/api", "/rest", "/graphql", "/v1/", "/v2/")
+_XML_HINTS = ("xml", "soap", "upload")
+_ADMIN_HINTS = ("admin", "dashboard", "manage", "internal")
+
+
+def seed_invariant_goals(db, job) -> list[ScanGoal]:
+    """Semeia os invariantes do scan (idempotente por texto+scope)."""
+    existing = {
+        (g.source, g.vuln_class, str((g.acceptance or {}).get("type")))
+        for g in db.query(ScanGoal).filter(ScanGoal.scan_job_id == int(job.id)).all()
+    }
+    created: list[ScanGoal] = []
+    seeds = [
+        {
+            "text": "Cobrir com intents ≥80% dos endpoints observados",
+            "vuln_class": None,
+            "acceptance": {"type": "coverage_pct", "threshold": INVARIANT_COVERAGE_THRESHOLD, "scope": "endpoints"},
+        },
+        {
+            "text": "Todo finding confirmado com evidência em papel proof",
+            "vuln_class": None,
+            "acceptance": {"type": "evidence_binding_pct", "threshold": INVARIANT_EVIDENCE_THRESHOLD, "scope": "confirmed_findings"},
+        },
+    ]
+    for seed in seeds:
+        key = ("invariant", seed["vuln_class"], str(seed["acceptance"]["type"]))
+        if key in existing:
+            continue
+        goal = ScanGoal(
+            scan_job_id=int(job.id),
+            text=seed["text"],
+            vuln_class=seed["vuln_class"],
+            acceptance=seed["acceptance"],
+            status="open",
+            source="invariant",
+        )
+        db.add(goal)
+        db.flush()
+        created.append(goal)
+    return created
+
+
+def _families_for_surface(endpoints: list[OffensiveEndpoint], params_by_endpoint: dict[int, list[OffensiveParameter]]) -> dict[str, dict[str, Any]]:
+    """Regra mecânica superfície → famílias, com as evidências (urls) usadas."""
+    matches: dict[str, dict[str, Any]] = {}
+
+    def _add(family: str, url: str, why: str) -> None:
+        bucket = matches.setdefault(family, {"urls": [], "reasons": set()})
+        if len(bucket["urls"]) < 10 and url not in bucket["urls"]:
+            bucket["urls"].append(url)
+        bucket["reasons"].add(why)
+
+    for ep in endpoints:
+        url = str(ep.normalized_url or ep.url or "").lower()
+        method = str(ep.method or "GET").upper()
+        params = params_by_endpoint.get(int(ep.id), [])
+        has_params = bool(params) or "?" in str(ep.url or "")
+        if has_params:
+            _add("sqli", url, "endpoint parametrizado")
+            _add("xss", url, "endpoint parametrizado")
+            _add("nosql_injection", url, "endpoint parametrizado")
+        if any(hint in url for hint in _API_HINTS):
+            _add("bola_bfla", url, "endpoint de API")
+            _add("idor", url, "endpoint de API com possível referência a objeto")
+        if any(hint in url for hint in _AUTH_HINTS):
+            _add("auth_bypass", url, "endpoint de autenticação")
+            _add("user_enum", url, "endpoint de autenticação/registro")
+            _add("jwt_oauth", url, "endpoint de token/sessão")
+        if any(hint in url for hint in _XML_HINTS) or "xml" in str(ep.content_type or "").lower():
+            _add("xxe", url, "superfície XML/upload")
+        if any(hint in url for hint in _ADMIN_HINTS):
+            _add("broken_access_control", url, "superfície administrativa")
+        if method in {"POST", "PUT", "PATCH", "DELETE"}:
+            _add("csrf", url, "endpoint mutante")
+    return matches
+
+
+def materialize_family_goals(db, job) -> list[ScanGoal]:
+    """Materializa goals de família a partir da superfície (idempotente)."""
+    endpoints = (
+        db.query(OffensiveEndpoint)
+        .filter(OffensiveEndpoint.scan_job_id == int(job.id))
+        .order_by(OffensiveEndpoint.id.asc())
+        .limit(500)
+        .all()
+    )
+    if not endpoints:
+        return []
+    params = (
+        db.query(OffensiveParameter)
+        .filter(OffensiveParameter.scan_job_id == int(job.id))
+        .all()
+    )
+    params_by_endpoint: dict[int, list[OffensiveParameter]] = {}
+    for param in params:
+        params_by_endpoint.setdefault(int(param.endpoint_id), []).append(param)
+
+    matches = _families_for_surface(endpoints, params_by_endpoint)
+    existing = {
+        str(g.vuln_class)
+        for g in db.query(ScanGoal).filter(
+            ScanGoal.scan_job_id == int(job.id), ScanGoal.source == "family"
+        ).all()
+    }
+    created: list[ScanGoal] = []
+    for family_id, info in sorted(matches.items()):
+        if family_id in existing:
+            continue
+        win_conditions = _family_win_conditions_with_db(db, family_id)
+        goal = ScanGoal(
+            scan_job_id=int(job.id),
+            text=f"Provar ou refutar {family_id} na superfície observada ({len(info['urls'])} alvos amostra)",
+            vuln_class=family_id,
+            acceptance={
+                "type": "family_probe",
+                "scope": {"family": family_id},
+                "min_observed_facts": 1,
+            },
+            status="open",
+            source="family",
+            win_conditions=win_conditions,
+        )
+        db.add(goal)
+        db.flush()
+        created.append(goal)
+    return created
+
+
+def _family_win_conditions_with_db(db, family_id: str) -> list[dict[str, Any]]:
+    try:
+        from app.services.skill_book_service import get_skill_book
+
+        book = get_skill_book(db, family_id)
+    except Exception:  # noqa: BLE001
+        return []
+    if not book:
+        return []
+    win = dict(book.get("playbook") or {}).get("win_conditions")
+    return [dict(win)] if isinstance(win, dict) and win else []
+
+
+def evaluate_goal_acceptance(db, goal: ScanGoal) -> tuple[float, bool]:
+    """Avaliação quantitativa. Retorna (medida, atingiu_threshold)."""
+    acceptance = dict(goal.acceptance or {})
+    acc_type = str(acceptance.get("type") or "")
+    threshold = float(acceptance.get("threshold") or acceptance.get("min_observed_facts") or 1)
+
+    if acc_type == "coverage_pct":
+        total = db.query(OffensiveEndpoint).filter(OffensiveEndpoint.scan_job_id == int(goal.scan_job_id)).count()
+        if total == 0:
+            return 0.0, False
+        covered = _covered_endpoint_urls(db, int(goal.scan_job_id))
+        measured = round(100.0 * len(covered) / total, 2)
+        return measured, measured >= threshold
+
+    if acc_type == "evidence_binding_pct":
+        confirmed = (
+            db.query(Finding)
+            .filter(Finding.scan_job_id == int(goal.scan_job_id), Finding.verification_status == "confirmed")
+            .count()
+        )
+        if confirmed == 0:
+            return 0.0, False
+        from app.services.exploration.evidence_roles import scan_evidence_role_summary
+
+        summary = scan_evidence_role_summary(db, int(goal.scan_job_id))
+        with_proof = int(summary.get("with_proof") or 0)
+        measured = round(100.0 * with_proof / max(int(summary.get("total_findings") or 1), 1), 2)
+        return measured, measured >= threshold
+
+    if acc_type == "family_probe":
+        family = str((acceptance.get("scope") or {}).get("family") or goal.vuln_class or "")
+        observed = (
+            db.query(ScanFact)
+            .filter(
+                ScanFact.scan_job_id == int(goal.scan_job_id),
+                ScanFact.family_id == family,
+                ScanFact.confidence == "observed",
+            )
+            .count()
+        )
+        return float(observed), observed >= int(threshold)
+
+    if acc_type == "fact_count":
+        scope_family = str((acceptance.get("scope") or {}).get("family") or "")
+        q = db.query(ScanFact).filter(ScanFact.scan_job_id == int(goal.scan_job_id), ScanFact.confidence == "observed")
+        if scope_family:
+            q = q.filter(ScanFact.family_id == scope_family)
+        measured = float(q.count())
+        return measured, measured >= threshold
+
+    if acc_type == "finding_confirmed":
+        scope_family = str((acceptance.get("scope") or {}).get("family") or "")
+        q = db.query(Finding).filter(Finding.scan_job_id == int(goal.scan_job_id), Finding.verification_status == "confirmed")
+        measured = 0.0
+        for row in q.all():
+            if not scope_family:
+                measured += 1
+                continue
+            details = dict(row.details or {})
+            if str(details.get("vuln_family") or "").lower() == scope_family.lower():
+                measured += 1
+        return measured, measured >= threshold
+
+    return 0.0, False
+
+
+def _covered_endpoint_urls(db, scan_job_id: int) -> set[str]:
+    """URLs de endpoints tocados por intents terminais (done/exhausted)."""
+    covered: set[str] = set()
+    rows = (
+        db.query(ScanIntent)
+        .filter(
+            ScanIntent.scan_job_id == int(scan_job_id),
+            ScanIntent.state.in_(["done", "exhausted", "running"]),
+        )
+        .all()
+    )
+    for row in rows:
+        surface = dict(row.surface or {})
+        url = str(surface.get("url") or "").strip().lower()
+        if url:
+            covered.add(url.split("?", 1)[0].rstrip("/"))
+    return covered
+
+
+def prove_goal(db, goal: ScanGoal, *, evidence_ref: str | None = None) -> bool:
+    """Fecha o goal SOMENTE se a aceitação mecânica estiver atingida."""
+    measured, met = evaluate_goal_acceptance(db, goal)
+    if not met:
+        goal.stale_rounds = int(goal.stale_rounds or 0) + 1
+        db.flush()
+        return False
+    goal.status = "met"
+    goal.evidence_ref = (evidence_ref or goal.evidence_ref or f"measured={measured}")[:4000]
+    goal.met_at = datetime.now()
+    goal.stale_rounds = 0
+    db.flush()
+    return True
+
+
+def open_goals(db, scan_job_id: int) -> list[ScanGoal]:
+    return (
+        db.query(ScanGoal)
+        .filter(ScanGoal.scan_job_id == int(scan_job_id), ScanGoal.status == "open")
+        .order_by(ScanGoal.id.asc())
+        .all()
+    )
+
+
+def goals_summary(db, scan_job_id: int) -> list[dict[str, Any]]:
+    """Resumo para o situational do planner (com medida atual)."""
+    out: list[dict[str, Any]] = []
+    for goal in db.query(ScanGoal).filter(ScanGoal.scan_job_id == int(scan_job_id)).order_by(ScanGoal.id.asc()).all():
+        measured, met = evaluate_goal_acceptance(db, goal)
+        out.append({
+            "id": goal.id,
+            "text": goal.text[:200],
+            "vuln_class": goal.vuln_class,
+            "source": goal.source if goal.source in EXPLORATION_GOAL_SOURCES else "invariant",
+            "status": goal.status,
+            "acceptance": dict(goal.acceptance or {}),
+            "measured": measured,
+            "met": met,
+            "stale_rounds": int(goal.stale_rounds or 0),
+        })
+    return out

@@ -1,0 +1,423 @@
+"""Testes da Exploration Layer (grafo de exploração estilo ARTEX).
+
+Cobre os serviços mecânicos: facts, admission (dedup/regras de estado/loop),
+goals (materialização + aceitação quantitativa), planner (parse tolerante +
+rodada com LLM mockado), executor (CAS/classificação/zombie) e evidence_roles.
+Sem DB real — um FakeDb mínimo emula as queries encadeadas do SQLAlchemy.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+from app.models.models import (
+    EvidenceArtifact,
+    Finding,
+    ObservedRequest,
+    ScanFact,
+    ScanGoal,
+    ScanIntent,
+    ScanPlannerEvent,
+    ScanPlannerTodo,
+)
+from app.services.exploration import admission, evidence_roles, executor, facts, goals, planner
+
+
+# ── FakeDb mínimo ─────────────────────────────────────────────────────────────
+
+class FakeQuery:
+    def __init__(self, rows):
+        self._rows = list(rows)
+        self.updated = None
+
+    def filter(self, *a, **k):
+        return self
+
+    def order_by(self, *a, **k):
+        return self
+
+    def limit(self, n):
+        return self
+
+    def offset(self, n):
+        return self
+
+    def all(self):
+        return list(self._rows)
+
+    def count(self):
+        return len(self._rows)
+
+    def first(self):
+        return self._rows[0] if self._rows else None
+
+    def update(self, values, synchronize_session=False):
+        for row in self._rows:
+            for key, value in values.items():
+                setattr(row, key, value)
+        self.updated = values
+        return len(self._rows)
+
+
+class FakeDb:
+    def __init__(self, rows_by_model=None):
+        self.rows_by_model = dict(rows_by_model or {})
+        self.added = []
+        self._next_id = 1000
+
+    def query(self, *entities):
+        key = entities[0]
+        return FakeQuery(self.rows_by_model.get(key, []))
+
+    def add(self, obj):
+        self.added.append(obj)
+
+    def flush(self):
+        for obj in self.added:
+            if getattr(obj, "id", None) is None:
+                self._next_id += 1
+                obj.id = self._next_id
+
+    def refresh(self, obj):
+        return None
+
+
+def _goal(**kw):
+    base = dict(
+        id=1, scan_job_id=1, text="g", vuln_class="sqli", acceptance={},
+        status="open", source="family", evidence_ref=None, win_conditions=[],
+        stale_rounds=0, met_at=None,
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _intent(**kw):
+    base = dict(
+        id=1, scan_job_id=1, goal_id=None, summary="i", family_id="sqli",
+        surface={"url": "http://t/a?x=1", "method": "GET", "param": "x"},
+        asset_ids=[], parent_ids=[], state="open", owner="planner",
+        output_conclusion=None, blocked_reason=None,
+        signature="sig", mechanism_key="mech", continue_count=0,
+        retry_count=0, planner_round=1, fact_ids=[], intent_metadata={},
+        created_at=datetime.now(), updated_at=datetime.now(),
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _fact(**kw):
+    base = dict(
+        id=1, scan_job_id=1, intent_id=None, finding_id=None, family_id="sqli",
+        summary="f", detail=None, evidence=None, confidence="observed",
+        negative=False, recheck_count=0, created_at=datetime.now(),
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+# ── facts ─────────────────────────────────────────────────────────────────────
+
+def test_record_fact_grava_fact_e_evento():
+    db = FakeDb()
+    fact = facts.record_fact(db, 1, summary="achou x", family_id="sqli")
+    assert isinstance(fact, ScanFact)
+    events = [o for o in db.added if isinstance(o, ScanPlannerEvent)]
+    assert len(events) == 1
+    assert events[0].kind == "fact"
+    assert events[0].fact_ids == [fact.id]
+
+
+def test_record_fact_confidence_invalida_degrada_para_observed():
+    db = FakeDb()
+    fact = facts.record_fact(db, 1, summary="x", confidence="guess", emit_event=False)
+    assert fact.confidence == "observed"
+
+
+def test_summarize_fact_trunca_summary():
+    fact = _fact(summary="a" * 500)
+    out = facts.summarize_fact(fact)
+    assert len(out["summary"]) == 240
+    assert out["confidence"] == "observed"
+
+
+def test_recheckable_negative_facts_filtra_mock():
+    row = _fact(negative=True, confidence="inferred", recheck_count=0)
+    db = FakeDb({ScanFact: [row]})
+    out = facts.recheckable_negative_facts(db, 1)
+    assert out == [row]
+    facts.mark_rechecked(db, row)
+    assert row.recheck_count == 1
+
+
+# ── admission ─────────────────────────────────────────────────────────────────
+
+def test_signature_estavel_e_normalizada():
+    s1 = admission.intent_signature("SQLI", {"url": "HTTP://T/A#frag", "method": "get", "param": "X"})
+    s2 = admission.intent_signature("sqli", {"url": "http://t/a", "method": "GET", "param": "x"})
+    assert s1 == s2
+    mech = admission.mechanism_key("sqli", {"url": "http://t/a?x=1"}, "union")
+    assert mech != admission.mechanism_key("sqli", {"url": "http://t/a?x=1"}, "boolean")
+
+
+def _admit(db, proposals, **kw):
+    admission._semantic_duplicate = lambda *a, **k: False  # sem embedding no teste
+    return admission.admit_intents(db, 1, proposals, **kw)
+
+
+def test_admission_rejeita_duplicado_aberto():
+    sig = admission.intent_signature("sqli", {"url": "http://t/a", "method": "GET", "param": "x"})
+    db = FakeDb({ScanIntent: [_intent(state="open", signature=sig)]})
+    admitted, rejected = _admit(db, [{
+        "summary": "testar sqli", "family_id": "sqli",
+        "surface": {"url": "http://t/a", "method": "GET", "param": "x"},
+    }])
+    assert not admitted
+    assert rejected[0]["reason"] == "duplicate_open"
+
+
+def test_admission_done_so_com_delta_de_mecanismo():
+    sig = admission.intent_signature("sqli", {"url": "http://t/a", "method": "GET", "param": "x"})
+    mech = admission.mechanism_key("sqli", {"url": "http://t/a"}, "union")
+    db = FakeDb({ScanIntent: [_intent(state="done", signature=sig, mechanism_key=mech)]})
+    proposal = {"summary": "sqli", "family_id": "sqli", "surface": {"url": "http://t/a", "method": "GET", "param": "x"}}
+    _, rejected = _admit(db, [{**proposal, "mechanism": "union"}])
+    assert rejected[0]["reason"] == "duplicate_done_same_mechanism"
+    admitted, _ = _admit(FakeDb({ScanIntent: [_intent(state="done", signature=sig, mechanism_key=mech)]}),
+                         [{**proposal, "mechanism": "boolean"}])
+    assert len(admitted) == 1
+
+
+def test_admission_exhausted_permite_um_continue():
+    sig = admission.intent_signature("sqli", {"url": "http://t/a"})
+    old = _intent(state="exhausted", signature=sig, continue_count=0)
+    db = FakeDb({ScanIntent: [old]})
+    admitted, _ = _admit(db, [{"summary": "retry", "family_id": "sqli", "surface": {"url": "http://t/a"}}])
+    assert admitted[0].continue_count == 1
+    old2 = _intent(state="exhausted", signature=sig, continue_count=1)
+    _, rejected = _admit(FakeDb({ScanIntent: [old2]}),
+                         [{"summary": "retry2", "family_id": "sqli", "surface": {"url": "http://t/a"}}])
+    assert rejected[0]["reason"] == "continue_quota_exhausted"
+
+
+def test_admission_loop_detector_bloqueia_permanente():
+    sig = admission.intent_signature("sqli", {"url": "http://t/a"})
+    rows = [_intent(id=i, state="done", signature=sig, mechanism_key=f"m{i}") for i in range(3)]
+    _, rejected = _admit(FakeDb({ScanIntent: rows}),
+                         [{"summary": "x", "family_id": "sqli", "surface": {"url": "http://t/a"}, "mechanism": "novo"}])
+    assert rejected[0]["reason"] == "loop_detected"
+
+
+def test_admission_quota_de_rodada():
+    db = FakeDb()
+    admitted, rejected = _admit(db, [
+        {"summary": "a", "family_id": "sqli", "surface": {"url": "http://t/1"}},
+        {"summary": "b", "family_id": "xss", "surface": {"url": "http://t/2"}},
+    ], max_admit=1)
+    assert len(admitted) == 1
+    assert rejected[0]["reason"] == "round_quota"
+
+
+# ── goals ─────────────────────────────────────────────────────────────────────
+
+def test_families_for_surface_regra_mecanica():
+    ep_login = SimpleNamespace(id=1, normalized_url="http://t/login", url="http://t/login", method="POST", content_type="text/html")
+    ep_api = SimpleNamespace(id=2, normalized_url="http://t/api/users", url="http://t/api/users?id=1", method="GET", content_type="application/json")
+    params = {2: [SimpleNamespace(endpoint_id=2, name="id", location="query")]}
+    matches = goals._families_for_surface([ep_login, ep_api], params)
+    assert "auth_bypass" in matches and "user_enum" in matches and "jwt_oauth" in matches
+    assert "bola_bfla" in matches and "idor" in matches
+    assert "sqli" in matches and "xss" in matches
+    assert "csrf" in matches  # POST mutante
+
+
+def test_evaluate_family_probe_quantitativo():
+    goal = _goal(acceptance={"type": "family_probe", "scope": {"family": "sqli"}, "min_observed_facts": 1})
+    db = FakeDb({ScanFact: [_fact(family_id="sqli", confidence="observed")]})
+    measured, met = goals.evaluate_goal_acceptance(db, goal)
+    assert met and measured >= 1
+
+
+def test_prove_goal_so_fecha_com_metrica_atingida(monkeypatch):
+    goal = _goal(acceptance={"type": "family_probe", "scope": {"family": "sqli"}, "min_observed_facts": 1})
+    db = FakeDb({ScanFact: [_fact(family_id="sqli")]})
+    assert goals.prove_goal(db, goal) is True
+    assert goal.status == "met"
+    assert goal.met_at is not None
+
+    goal2 = _goal(acceptance={"type": "family_probe", "scope": {"family": "xss"}, "min_observed_facts": 2})
+    db2 = FakeDb({ScanFact: []})
+    assert goals.prove_goal(db2, goal2) is False
+    assert goal2.status == "open"
+    assert goal2.stale_rounds == 1
+
+
+def test_win_conditions_no_playbook_schema_v2():
+    from app.services.skill_book_service import _build_family_playbook, _new_book_data
+
+    playbook = _build_family_playbook("sqli", _new_book_data("sqli"))
+    assert playbook["schema_version"] == 2
+    win = playbook["win_conditions"]
+    assert win["signal"]
+    assert win["promote_when"]
+    assert win["proof_role_required"] is True
+    assert win["min_observed_facts"] == 1
+
+
+# ── planner ───────────────────────────────────────────────────────────────────
+
+def test_parse_planner_output_tolerante():
+    assert planner.parse_planner_output('{"intents": [{"summary": "a"}]}') == [{"summary": "a"}]
+    assert planner.parse_planner_output('texto {"intents": [{"summary": "b"}]} fim') == [{"summary": "b"}]
+    assert planner.parse_planner_output("lixo total") == []
+    assert planner.parse_planner_output("") == []
+
+
+def test_run_planner_round_com_llm_mock(monkeypatch):
+    monkeypatch.setattr(planner.settings, "exploration_planner_enabled", True)
+    monkeypatch.setattr(planner, "_call_planner_llm", lambda situational: [{
+        "summary": "cavar sqli no login",
+        "family_id": "sqli",
+        "surface": {"url": "http://t/login", "method": "POST", "param": "email"},
+        "depends_on_fact_ids": [],
+        "todos": ["confirmar booleano", "mapear tabelas"],
+    }])
+    monkeypatch.setattr(goals, "_family_win_conditions_with_db", lambda db, fam: [])
+
+    job = SimpleNamespace(id=1, state_data={}, target_query="http://t", status="running", current_step="P10")
+    db = FakeDb()
+    out = planner.run_planner_round(db, job)
+    assert out["llm_used"] is True
+    assert out["intents_admitted"] == 1
+    intents = [o for o in db.added if isinstance(o, ScanIntent)]
+    todos = [o for o in db.added if isinstance(o, ScanPlannerTodo)]
+    assert intents and todos
+    # cadeia serial: primeiro todo in_progress, demais pending
+    assert todos[0].status == "in_progress"
+    assert todos[1].status == "pending"
+    events = [o for o in db.added if isinstance(o, ScanPlannerEvent)]
+    assert any(e.kind == "planner_round" for e in events)
+
+
+def test_run_planner_round_sem_llm_roda_partes_mecanicas(monkeypatch):
+    monkeypatch.setattr(planner.settings, "exploration_planner_enabled", False)
+    monkeypatch.setattr(goals, "_family_win_conditions_with_db", lambda db, fam: [])
+    job = SimpleNamespace(id=1, state_data={}, target_query="http://t", status="running", current_step="P04")
+    db = FakeDb()
+    out = planner.run_planner_round(db, job)
+    assert out["llm_used"] is False
+    assert out["intents_admitted"] == 0
+    # invariantes semeados mesmo sem LLM
+    goals_created = [o for o in db.added if isinstance(o, ScanGoal)]
+    assert any(g.source == "invariant" for g in goals_created)
+
+
+# ── executor ──────────────────────────────────────────────────────────────────
+
+def test_classify_result_mapeia_estados_ricos():
+    assert executor.classify_result({"status": "executed"}) == ("done", "executed")
+    state, _ = executor.classify_result({"exhausted": True, "reason": "timeout"})
+    assert state == "exhausted"
+    state, reason = executor.classify_result({"error": "dispatch_failed"})
+    assert state == "blocked" and "dispatch" in reason
+    state, reason = executor.classify_result({"skipped": True, "reason": "no_skill_book"})
+    assert state == "blocked" and reason == "no_skill_book"
+
+
+def test_claim_next_intent_cas():
+    candidate = _intent(state="open")
+    db = FakeDb({ScanIntent: [candidate]})
+    claimed = executor.claim_next_intent(db, 1)
+    assert claimed is candidate
+    assert candidate.state == "running"  # update do CAS aplicado
+    db.rows_by_model[ScanIntent] = []  # fronteira esvaziada após o claim
+    assert executor.claim_next_intent(db, 1) is None
+
+
+def test_execute_intent_grava_terminal_facts_e_evento(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.family_test_runner.run_guided_family_or_dedicated",
+        lambda db, job, family_id, *, execution_context="external": {
+            "status": "executed", "findings_created": 1, "proofs_found": [{"template": "t"}],
+        },
+    )
+    intent = _intent(state="running")
+    db = FakeDb()
+    job = SimpleNamespace(id=1)
+    out = executor.execute_intent(db, job, intent)
+    assert out["terminal"] == "done"
+    assert intent.state == "done"
+    facts_created = [o for o in db.added if isinstance(o, ScanFact)]
+    assert facts_created and facts_created[0].negative is False
+    events = [o for o in db.added if isinstance(o, ScanPlannerEvent)]
+    assert any(e.kind == "intent_done" for e in events)
+    assert intent.fact_ids
+
+
+def test_zombie_sweep_marca_exhausted():
+    old = datetime.now() - timedelta(minutes=45)
+    zombie = _intent(id=7, state="running", updated_at=old, created_at=old)
+    db = FakeDb({ScanIntent: [zombie]})
+    swept = executor.sweep_zombie_intents(db, 1, max_age_minutes=30)
+    assert swept == [7]
+    assert zombie.state == "exhausted"
+
+
+# ── evidence_roles ────────────────────────────────────────────────────────────
+
+def _artifact(**kw):
+    base = dict(
+        id=1, scan_job_id=1, finding_id=10, artifact_type="tool_output",
+        tool_name="sqlmap", validation_status="candidate", payload=None,
+        exploit_request={}, exploit_response_ref=None,
+        baseline_request={}, baseline_response_ref=None,
+        diff_summary=None, artifact_role="supporting", role_note=None, role_order=0,
+        created_at=datetime.now(),
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_classify_artifact_roles():
+    proof = _artifact(payload="' AND 1=1-- -", exploit_request={"url": "http://t"}, exploit_response_ref="tbl: users")
+    role, order, _ = evidence_roles.classify_artifact_role(proof)
+    assert (role, order) == ("proof", 1)
+    baseline = _artifact(baseline_request={"url": "http://t"})
+    role, _, _ = evidence_roles.classify_artifact_role(baseline)
+    assert role == "baseline"
+    verification = _artifact(artifact_type="retest", validation_status="confirmed")
+    role, _, _ = evidence_roles.classify_artifact_role(verification)
+    assert role == "verification"
+    supporting = _artifact()
+    role, _, _ = evidence_roles.classify_artifact_role(supporting)
+    assert role == "supporting"
+
+
+def test_bind_evidence_atribui_papeis_e_marca_gap():
+    finding = SimpleNamespace(id=10, scan_job_id=1, url="http://t/a", details={})
+    proof = _artifact(payload="x", exploit_request={"url": "u"})
+    db = FakeDb({EvidenceArtifact: [proof], ObservedRequest: []})
+    summary = evidence_roles.bind_evidence_to_finding(db, finding)
+    assert summary["has_proof"] is True
+    assert proof.artifact_role == "proof"
+    assert proof.role_note
+
+    db2 = FakeDb({EvidenceArtifact: [], ObservedRequest: []})
+    summary2 = evidence_roles.bind_evidence_to_finding(db2, finding)
+    assert summary2.get("gap")
+
+
+def test_verify_finding_evidence_mecanico():
+    finding = SimpleNamespace(id=10, scan_job_id=1)
+    proof = _artifact(payload="abc123", exploit_response_ref="...abc123...")
+    db = FakeDb({EvidenceArtifact: [proof]})
+    out = evidence_roles.verify_finding_evidence(db, finding)
+    assert out["verified"] is True
+
+    db2 = FakeDb({EvidenceArtifact: []})
+    out2 = evidence_roles.verify_finding_evidence(db2, finding)
+    assert out2["verified"] is False
+    assert out2["reason"] == "no_proof_role_artifact"
+    assert out2["evidence_limited"] is True

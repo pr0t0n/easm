@@ -230,6 +230,11 @@ class EvidenceArtifact(Base):
     reproduction_steps: Mapped[list] = mapped_column(JSONB, default=list)
     workspace_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     artifact_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
+    # Papel da evidência no finding: baseline|proof|verification|supporting
+    # (Exploration Layer — bind mecânico request/response ↔ finding).
+    artifact_role: Mapped[str] = mapped_column(String(30), default="supporting", index=True)
+    role_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    role_order: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
 
     scan_job = relationship("ScanJob")
@@ -854,6 +859,9 @@ class ScanWorkItem(Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Razão mecânica quando status="blocked" (Exploration Layer): enqueue_error,
+    # network, missing_mechanism, waf_block... alimenta a política de retry ≤2.
+    blocked_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     result: Mapped[dict] = mapped_column(JSONB, default=dict)
     item_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
@@ -872,6 +880,11 @@ class WorkItemAttempt(Base):
     mcp_request_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
     runner_job_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
     error_class: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    # Classificação terminal rica (Exploration Layer): completed|exhausted|
+    # blocked + porquê — timeout com output parcial NÃO é fracasso, é
+    # "continue de onde parou".
+    terminal_reason: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    partial_output_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
     state_history: Mapped[list] = mapped_column(JSONB, default=list)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -1659,3 +1672,162 @@ class ScanStateShard(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now)
 
     scan_job = relationship("ScanJob")
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Exploration Layer — grafo de exploração (goals/intents/facts/todos/events).
+#
+# A espinha do scan deixa de ser apenas a fila de work items por fase e passa a
+# ter um grafo vivo: goals (o que provar), intents (hipóteses de trabalho com
+# estado rico), facts (o que foi descoberto, com confiança), planner todos
+# (cadeias seriais com dependência de facts) e eventos (gatilhos com conteúdo
+# que acordam o planner). Convive com o pipeline P01–P22 durante a migração.
+# ──────────────────────────────────────────────────────────────────────────────
+
+EXPLORATION_INTENT_STATES = (
+    "open", "running", "done", "exhausted", "blocked", "stopped", "paused",
+)
+EXPLORATION_FACT_CONFIDENCES = ("observed", "inferred")
+EXPLORATION_GOAL_STATUSES = ("open", "met")
+EXPLORATION_GOAL_SOURCES = ("invariant", "family", "operator")
+EXPLORATION_EVENT_KINDS = (
+    "intent_done", "finding", "goal", "hint", "heartbeat", "fact",
+)
+EXPLORATION_ARTIFACT_ROLES = ("baseline", "proof", "verification", "supporting")
+
+
+class ScanGoal(Base):
+    """Objetivo auditável do scan: o que precisa ser provado/coberto.
+
+    A aceitação é quantitativa e avaliada mecanicamente a partir do grafo
+    (coverage_pct, fact_count, finding_confirmed) — nunca por impressão do LLM.
+    ``win_conditions`` espelha as condições do playbook do skill book da
+    família, quando o goal vem de materialização por superfície.
+    """
+    __tablename__ = "scan_goals"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), index=True)
+    text: Mapped[str] = mapped_column(Text)
+    vuln_class: Mapped[str | None] = mapped_column(String(120), nullable=True, index=True)
+    # {"type": "coverage_pct|fact_count|finding_confirmed", "threshold": N, "scope": ...}
+    acceptance: Mapped[dict] = mapped_column(JSONB, default=dict)
+    status: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    source: Mapped[str] = mapped_column(String(20), default="invariant", index=True)
+    evidence_ref: Mapped[str | None] = mapped_column(Text, nullable=True)
+    win_conditions: Mapped[list] = mapped_column(JSONB, default=list)
+    stale_rounds: Mapped[int] = mapped_column(Integer, default=0)
+    met_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    scan_job = relationship("ScanJob")
+
+
+class ScanIntent(Base):
+    """Unidade de exploração: uma hipótese de trabalho contra uma superfície.
+
+    Estados ricos: ``exhausted`` (progresso parcial cortado por budget/timeout —
+    retomável via continue), ``blocked`` (falta mecanismo/recurso — retry ≤2),
+    ``stopped``/``paused`` (contenção futura). A assinatura mecânica
+    (family+surface normalizada) alimenta o dedup do intent_admission.
+    """
+    __tablename__ = "scan_intents"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), index=True)
+    summary: Mapped[str] = mapped_column(Text)
+    family_id: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)
+    goal_id: Mapped[int | None] = mapped_column(ForeignKey("scan_goals.id"), nullable=True, index=True)
+    # {"url": ..., "kind": ..., "method": ..., "param": ...}
+    surface: Mapped[dict] = mapped_column(JSONB, default=dict)
+    asset_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    parent_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    state: Mapped[str] = mapped_column(String(20), default="open", index=True)
+    owner: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    output_conclusion: Mapped[str | None] = mapped_column(Text, nullable=True)
+    blocked_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    signature: Mapped[str] = mapped_column(String(500), default="", index=True)
+    mechanism_key: Mapped[str] = mapped_column(String(255), default="", index=True)
+    continue_count: Mapped[int] = mapped_column(Integer, default=0)
+    retry_count: Mapped[int] = mapped_column(Integer, default=0)
+    planner_round: Mapped[int] = mapped_column(Integer, default=0)
+    fact_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    intent_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now, index=True)
+
+    scan_job = relationship("ScanJob")
+    goal = relationship("ScanGoal")
+
+
+class ScanFact(Base):
+    """Descoberta do grafo: afirmação com confiança e evidência.
+
+    ``confidence=observed`` vem de output real de ferramenta; ``inferred`` vem
+    do planner/correlação. Facts negativos inferidos são re-checáveis (≤1
+    recheck) — um negativo nunca vira verdade permanente sem observação.
+    """
+    __tablename__ = "scan_facts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), index=True)
+    intent_id: Mapped[int | None] = mapped_column(ForeignKey("scan_intents.id"), nullable=True, index=True)
+    finding_id: Mapped[int | None] = mapped_column(ForeignKey("findings.id"), nullable=True, index=True)
+    family_id: Mapped[str | None] = mapped_column(String(60), nullable=True, index=True)
+    summary: Mapped[str] = mapped_column(Text)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence: Mapped[str | None] = mapped_column(Text, nullable=True)
+    confidence: Mapped[str] = mapped_column(String(20), default="observed", index=True)
+    negative: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    recheck_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+    scan_job = relationship("ScanJob")
+    intent = relationship("ScanIntent")
+    finding = relationship("Finding")
+
+
+class ScanPlannerTodo(Base):
+    """Cadeia serial viva do planner: o próximo elo só emite quando o fact
+    predecessor existe (memória de planejamento entre rodadas)."""
+    __tablename__ = "scan_planner_todos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), index=True)
+    ordem: Mapped[int] = mapped_column(Integer, default=0)
+    content: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    depends_on_fact_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    emitted_intent_id: Mapped[int | None] = mapped_column(ForeignKey("scan_intents.id"), nullable=True, index=True)
+    planner_round: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, onupdate=datetime.now)
+
+    scan_job = relationship("ScanJob")
+    emitted_intent = relationship("ScanIntent")
+
+
+class ScanPlannerEvent(Base):
+    """Gatilho com conteúdo: acorda o planner sabendo o que mudou.
+
+    Não é polling — o evento carrega a conclusão/intent/facts que o produziram.
+    ``processed_at`` marca quando o planner consumiu; o loop agrupa (debounce)
+    eventos pendentes por scan antes de rodar uma rodada.
+    """
+    __tablename__ = "scan_planner_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    scan_job_id: Mapped[int] = mapped_column(ForeignKey("scan_jobs.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(30), default="fact", index=True)
+    intent_id: Mapped[int | None] = mapped_column(ForeignKey("scan_intents.id"), nullable=True, index=True)
+    finding_id: Mapped[int | None] = mapped_column(ForeignKey("findings.id"), nullable=True, index=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fact_ids: Mapped[list] = mapped_column(JSONB, default=list)
+    event_metadata: Mapped[dict] = mapped_column("metadata", JSONB, default=dict)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, index=True)
+
+    scan_job = relationship("ScanJob")
+    intent = relationship("ScanIntent")
+    finding = relationship("Finding")

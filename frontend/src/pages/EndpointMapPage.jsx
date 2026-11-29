@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import client from "../api/client";
 import EndpointAst from "../components/EndpointAst";
 import EndpointMap from "../components/EndpointMap";
+import ExplorationEndpointMap from "../components/ExplorationEndpointMap";
+import ExplorationGraphPanel from "../components/ExplorationGraphPanel";
 import LogicFlows from "../components/LogicFlows";
 import ScanSelect from "../components/ScanSelect";
 import UtilizationPanel from "../components/UtilizationPanel";
@@ -213,6 +215,7 @@ export default function EndpointMapPage() {
           <span style={{ display: "flex", gap: 4, marginLeft: "auto" }}>
             {viewButton("ast", "Árvore (AST)")}
             {viewButton("graph", "Grafo")}
+            {viewButton("exploration", "Exploração (novo fluxo)")}
           </span>
         )}
       </div>
@@ -229,6 +232,9 @@ export default function EndpointMapPage() {
           <PhaseFlow scanId={scanId} scanStatus={selected?.status} />
           <UtilizationPanel consumption={mapData?.consumption} />
           <LogicFlows logic={mapData?.logic} />
+          {view === "exploration" && (
+            <ExplorationGraphPanel scanId={scanId} scanStatus={selected?.status} />
+          )}
           <div className="panel p-6">
             {view === "ast" ? (
               <>
@@ -236,6 +242,13 @@ export default function EndpointMapPage() {
                   Árvore da aplicação — host → path → método (clique no método para o detalhe coletado)
                 </div>
                 <EndpointAst data={mapData} logic={mapData?.logic} />
+              </>
+            ) : view === "exploration" ? (
+              <>
+                <div className="sk-eyebrow" style={{ marginBottom: 6 }}>
+                  Overlay do grafo de exploração — clique no endpoint para ver o que foi coletado
+                </div>
+                <ExplorationEndpointMap scanId={scanId} scanStatus={selected?.status} />
               </>
             ) : (
               <EndpointMap scanId={scanId} data={mapData} />

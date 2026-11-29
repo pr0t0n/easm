@@ -159,6 +159,12 @@ class Settings(BaseSettings):
     scan_work_queue_enabled: bool = True
     scan_work_queue_dispatch_limit: int = 300
     scan_work_queue_lease_seconds: int = 1800
+    # Exploration Layer (grafo de exploração estilo ARTEX): planner event-driven
+    # que emite intents a partir de goals/facts. Desligado por padrão — quando
+    # False, o materializador determinístico de cobertura ainda roda no tick.
+    exploration_planner_enabled: bool = False
+    exploration_planner_max_intents_per_round: int = 4
+    exploration_planner_model: str = "llama3.2:3b"
     # Capacidade por classe de recurso — alinhadas com KALI_MAX_PARALLEL=100.
     # cap_light=60: httpx/whatweb/subfinder — leves, I/O-bound, escalam bem.
     # cap_medium=40: nuclei/ffuf/dalfox — CPU+net moderado.

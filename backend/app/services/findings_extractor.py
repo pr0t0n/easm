@@ -3241,6 +3241,38 @@ def persist_finding_dicts(
             finding_url=finding_url, source_item=source_item, raw_stdout=raw_stdout,
         )
 
+        # ── Exploration Layer: gatilho com conteúdo para o planner ──────────
+        # Best-effort: classifica os papéis da evidência, grava o fact observed
+        # e emite o evento "finding" que acorda o planner sabendo o que mudou.
+        try:
+            from app.services.exploration.evidence_roles import bind_evidence_to_finding
+            from app.services.exploration.facts import record_fact
+            from app.models.models import ScanPlannerEvent
+
+            bind_summary = bind_evidence_to_finding(db, finding)
+            family = str(details.get("vuln_family") or "").strip().lower() or None
+            fact = record_fact(
+                db,
+                int(job.id),
+                summary=f"finding persistido: {title[:300]} ({severity})",
+                detail=f"tool={tool_col}; url={finding_url or domain_col}; verification={v_status}",
+                confidence="observed",
+                negative=False,
+                finding_id=int(finding.id),
+                family_id=family,
+                emit_event=False,
+            )
+            db.add(ScanPlannerEvent(
+                scan_job_id=int(job.id),
+                kind="finding",
+                finding_id=int(finding.id),
+                detail=f"novo finding {severity}/{v_status}: {title[:500]} | evidência={bind_summary}",
+                fact_ids=[int(fact.id)],
+            ))
+            db.flush()
+        except Exception:
+            pass
+
         # ── PoC Sandbox Execution (DeepAudit pattern) ─────────────────────────
         # HIGH/CRITICAL candidates → schedule P21 validation item.
         # P21 item completes → T1 block (tasks.py) promotes to 'confirmed'.

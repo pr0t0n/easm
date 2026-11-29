@@ -2113,6 +2113,23 @@ def watchdog_tick():
         db.close()
 
 
+# Executado a cada minuto pelo Celery Beat (ver celery_app.py beat_schedule)
+@celery.task(name="exploration.planner.tick", queue=PLATFORM_CONTROL_QUEUE)
+def exploration_planner_tick_task():
+    """Exploration Layer: agrupa gatilhos, roda o planner, garante o piso duro
+    de cobertura, varre intents zumbis e drena a fronteira de execução."""
+    db: Session = SessionLocal()
+    try:
+        from app.services.exploration.loop import exploration_planner_tick
+        return exploration_planner_tick(db)
+    except Exception as exc:
+        import logging as _elog
+        _elog.getLogger(__name__).error("exploration_planner_tick failed: %s", exc)
+        return {"error": str(exc)}
+    finally:
+        db.close()
+
+
 # Executado a cada 10 minutos pelo Celery Beat (ver celery_app.py beat_schedule)
 @celery.task(name="auth_session.revalidate", queue=PLATFORM_CONTROL_QUEUE)
 def auth_session_revalidate_tick():

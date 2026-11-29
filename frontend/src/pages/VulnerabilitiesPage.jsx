@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import client from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
 import EndpointMap from "../components/EndpointMap";
+import ExplorationGraphPanel from "../components/ExplorationGraphPanel";
 import ScanSelect from "../components/ScanSelect";
 import DomainsPage from "./DomainsPage";
 import "../styles/dashboard.css";
@@ -470,6 +471,7 @@ export default function VulnerabilitiesPage() {
             <div className="vuln-tabs">
               <button type="button" className="vuln-tab" onClick={() => setActiveTab("achados")}>Lista de achados</button>
               <button type="button" className="vuln-tab active">Por Subdomínio</button>
+              <button type="button" className="vuln-tab" onClick={() => setActiveTab("exploracao")}>Exploração (grafo)</button>
             </div>
             <div style={{ paddingBottom: 8 }}>
               <div className="cockpit-actions">
@@ -480,6 +482,42 @@ export default function VulnerabilitiesPage() {
           </div>
         </div>
         <DomainsPage embedded scanId={scanId} accessGroupId={accessGroupId} />
+      </div>
+    );
+  }
+
+  // ── Exploração (grafo de goals/intents/facts do teste selecionado) ─────────
+  if (activeTab === "exploracao") {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
+        <div style={{ padding: "24px 40px 0", background: "var(--surface)", borderBottom: "1px solid var(--line)" }}>
+          <div className="sk-eyebrow" style={{ marginBottom: 4 }}>Finds / Achados</div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+            <div className="vuln-tabs">
+              <button type="button" className="vuln-tab" onClick={() => setActiveTab("achados")}>Lista de achados</button>
+              <button type="button" className="vuln-tab" onClick={() => setActiveTab("subdominios")}>Por Subdomínio</button>
+              <button type="button" className="vuln-tab active">Exploração (grafo)</button>
+            </div>
+            <div style={{ paddingBottom: 8 }}>
+              <div className="cockpit-actions">
+                <CompanyScopeSelect value={accessGroupId} onChange={(value) => { setAccessGroupId(value); setScanId(""); }} />
+                <ScanSelect value={scanId} onChange={setScanId} accessGroupId={accessGroupId} />
+              </div>
+            </div>
+          </div>
+        </div>
+        <main className="dash">
+          <div className="content cockpit-shell" style={{ paddingTop: 16 }}>
+            {!scanId && (
+              <div className="sk-panel" style={{ padding: 14, fontSize: 12, color: "var(--ink-muted)" }}>
+                Selecione um teste no filtro acima para ver o grafo de exploração: os goals que o planner
+                precisa provar, os intents emitidos (com estado rico), os facts coletados e os eventos
+                que acordaram o planner. É aqui que aparece de onde cada finding saiu no novo fluxo.
+              </div>
+            )}
+            <ExplorationGraphPanel scanId={scanId} scanStatus={(availableScans.find((s) => String(s.id) === String(scanId)) || {}).status} />
+          </div>
+        </main>
       </div>
     );
   }
@@ -503,6 +541,7 @@ export default function VulnerabilitiesPage() {
         <div className="vuln-tabs" style={{ marginBottom: 16 }}>
           <button type="button" className="vuln-tab active">Lista de achados</button>
           <button type="button" className="vuln-tab" onClick={() => setActiveTab("subdominios")}>Por Subdomínio</button>
+          <button type="button" className="vuln-tab" onClick={() => setActiveTab("exploracao")}>Exploração (grafo)</button>
         </div>
 
         <section style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, marginBottom: 16 }}>
