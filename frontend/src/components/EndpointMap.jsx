@@ -80,8 +80,12 @@ function EndpointGraph({ graph }) {
     return <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>Sem relações mapeadas ainda — o grafo cresce conforme o JS é analisado e os endpoints são descobertos.</div>;
   }
   return (
-    <div style={{ overflowX: "auto" }}>
-      <svg width={laid.width} height={laid.height} style={{ display: "block", minWidth: "100%" }} role="img" aria-label="Mapa de relações entre JS, endpoints, credenciais e findings">
+    <div>
+      <div style={{
+        overflow: "auto", maxHeight: 420,
+        border: "1px solid var(--line)", borderRadius: 8, background: "var(--surface-soft)",
+      }}>
+        <svg width={laid.width} height={laid.height} style={{ display: "block", minWidth: "100%" }} role="img" aria-label="Mapa de relações entre JS, endpoints, credenciais e findings">
         <defs>
           <marker id="epmap-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--ink-soft)" />
@@ -131,6 +135,7 @@ function EndpointGraph({ graph }) {
           );
         })}
       </svg>
+      </div>
       {laid.hidden.count > 0 && (
         <div style={{ fontSize: 10, color: "var(--ink-muted)", marginTop: 4 }}>
           +{laid.hidden.count} nós omitidos do desenho (limite de {MAX_PER_COLUMN} por coluna) — a lista abaixo tem todos.
@@ -296,7 +301,7 @@ export default function EndpointMap({ scanId, focusFindingId = null, data: provi
       <EndpointGraph graph={graph} />
 
       {endpoints.length > 0 && (
-        <div style={{ marginTop: 12, display: "grid", gap: 8 }}>
+        <div style={{ marginTop: 12, display: "grid", gap: 8, maxHeight: 380, overflowY: "auto", paddingRight: 4 }}>
           {endpoints.map((ep) => (
             <div key={ep.id} style={{ border: "1px solid var(--canvas-muted)", borderRadius: 8, padding: "8px 10px" }}>
               <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
