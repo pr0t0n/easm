@@ -757,6 +757,68 @@ def test_merge_discovered_urls_filtra_host_e_estaticos():
     assert "http://t/a?id=1" in links and "http://t/b" in links
 
 
+# ── condução do planner (ARTEX: piso duro medido, lead diferenciado, todos) ──
+
+def _todo(**kw):
+    base = dict(
+        id=1, scan_job_id=1, ordem=0, content="passo", status="pending",
+        depends_on_fact_ids=[], emitted_intent_id=5, planner_round=1,
+        created_at=datetime.now(), updated_at=datetime.now(),
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_instrucao_rodada_piso_duro_medido_em_codigo():
+    # Fronteira vazia (sem intents open/running) + goal aberto ⇒ PISO DURO,
+    # detectado por estado, não por tom de prompt (ARTEX: HasActiveIntent).
+    db = FakeDb({ScanGoal: [_goal(status="open")], ScanIntent: []})
+    out = planner._round_instruction(db, SimpleNamespace(id=1), None)
+    assert out.startswith("PISO DURO")
+
+    # Com intent ativo a fronteira não está vazia — heartbeat normal.
+    db2 = FakeDb({ScanGoal: [_goal(status="open")], ScanIntent: [_intent(state="running")]})
+    out2 = planner._round_instruction(db2, SimpleNamespace(id=1), None)
+    assert out2.startswith("HEARTBEAT")
+
+    # Com gatilho, a rodada reage ao que mudou.
+    trigger = SimpleNamespace(kind="intent_done")
+    out3 = planner._round_instruction(db2, SimpleNamespace(id=1), [trigger])
+    assert out3.startswith("GATILHO")
+
+
+def test_situational_inclui_instrucao_e_todos_vivos():
+    db = FakeDb({
+        ScanGoal: [_goal(status="open")],
+        ScanIntent: [],
+        ScanPlannerTodo: [_todo(id=1, status="in_progress", content="cavar o fio do login")],
+    })
+    job = SimpleNamespace(id=1, target_query="http://t", status="running", state_data={})
+    situational = planner.build_situational(db, job)
+    assert situational["instrucao_rodada"].startswith("PISO DURO")
+    todos = situational["planejamento_todos"]
+    assert len(todos) == 1
+    assert todos[0]["passo"] == "cavar o fio do login"
+    assert todos[0]["status"] == "in_progress"
+
+
+def test_advance_todos_so_avanca_com_done():
+    t1 = _todo(id=1, ordem=0, status="in_progress")
+    t2 = _todo(id=2, ordem=1, status="pending")
+    db = FakeDb({ScanPlannerTodo: [t1, t2]})
+    planner.advance_todos(db, _intent(id=5, state="done"))
+    assert t1.status == "completed"
+    assert t2.status == "in_progress"
+
+    # blocked não entregou o passo — a cadeia não anda
+    t3 = _todo(id=3, ordem=0, status="in_progress")
+    t4 = _todo(id=4, ordem=1, status="pending")
+    db2 = FakeDb({ScanPlannerTodo: [t3, t4]})
+    planner.advance_todos(db2, _intent(id=5, state="blocked"))
+    assert t3.status == "in_progress"
+    assert t4.status == "pending"
+
+
 def test_zombie_sweep_marca_exhausted():
     old = datetime.now() - timedelta(minutes=45)
     zombie = _intent(id=7, state="running", updated_at=old, created_at=old)

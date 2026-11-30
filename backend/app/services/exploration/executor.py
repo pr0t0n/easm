@@ -154,6 +154,15 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
     intent.blocked_reason = reason if terminal == "blocked" else None
     db.flush()
 
+    # Cadeia serial do planner avança com o intent concluído (ARTEX: o todo da
+    # rodada vira completed e o próximo elo destrava para o próximo despertar).
+    try:
+        from app.services.exploration.planner import advance_todos
+
+        advance_todos(db, intent)
+    except Exception:  # noqa: BLE001 — avanço de todos nunca derruba o intent
+        logger.debug("advance_todos falhou intent=%s", intent.id, exc_info=True)
+
     # recon_bootstrap/recon_auth: a descoberta em si é o resultado; sessão
     # estabelecida é habilitação — nenhum dos dois é "probe sem prova".
     _intent_type = str(dict(intent.intent_metadata or {}).get("type") or "")
