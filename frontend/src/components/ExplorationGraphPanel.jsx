@@ -110,13 +110,51 @@ function FactRow({ fact }) {
           {fact.detail}
         </div>
       )}
+      {fact.evidence && (
+        <div className="sk-mono" style={{ fontSize: 8.5, color: "var(--ink-muted)", marginTop: 2, opacity: 0.85 }}>
+          evidência: {fact.evidence}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Linha de ataque: a narrativa cronológica do fluxo attacker — cada decisão do
+// planner, cada intent concluído e cada fact na ordem em que aconteceram.
+const ATTACK_LINE_STYLE = {
+  planner_round: { color: "var(--brand-500)", label: "planner" },
+  intent_done: { color: "var(--sev-low-solid)", label: "intent concluído" },
+  intent_exhausted: { color: "var(--sev-medium-solid)", label: "intent exaurido" },
+  fact: { color: "var(--sev-info-solid)", label: "fact" },
+  goal_proven: { color: "var(--sev-low-solid)", label: "goal provado" },
+  recon: { color: "var(--sev-info-solid)", label: "recon" },
+};
+
+function AttackLineRow({ event }) {
+  const cfg = ATTACK_LINE_STYLE[event.kind] || { color: "var(--ink-muted)", label: event.kind };
+  let detail = event.detail || "";
+  if (event.kind === "planner_round") {
+    try {
+      const parsed = JSON.parse(detail);
+      detail = `rodada ${parsed.round}: ${parsed.llm_used ? "LLM" : "determinístico"} · ` +
+        `${parsed.admitted} admitidos · ${parsed.rejected} rejeitados` +
+        (parsed.goals_proven?.length ? ` · goals provados: ${parsed.goals_proven.join(", ")}` : "");
+    } catch { /* detail não-JSON: mostra como veio */ }
+  }
+  return (
+    <div style={{ display: "flex", gap: 8, borderBottom: "1px solid var(--line-soft)", padding: "4px 0" }}>
+      <span className="sk-mono" style={{ fontSize: 8, color: "var(--ink-muted)", minWidth: 120 }}>
+        {event.created_at}
+      </span>
+      <Badge color={cfg.color}>{cfg.label}</Badge>
+      <span style={{ fontSize: 9.5, color: "var(--ink)" }}>{detail}</span>
     </div>
   );
 }
 
 export default function ExplorationGraphPanel({ scanId, scanStatus }) {
   const [data, setData] = useState(null);
-  const [section, setSection] = useState("goals");
+  const [section, setSection] = useState("attack");
 
   const load = useCallback(async () => {
     if (!scanId) return;
@@ -140,8 +178,12 @@ export default function ExplorationGraphPanel({ scanId, scanStatus }) {
   const facts = useMemo(() => (Array.isArray(data?.facts) ? data.facts : []), [data]);
   const events = useMemo(() => (Array.isArray(data?.events) ? data.events : []), [data]);
   const todos = useMemo(() => (Array.isArray(data?.todos) ? data.todos : []), [data]);
+  // Events vêm do mais novo para o mais antigo — a linha de ataque é cronológica.
+  const attackLine = useMemo(() => [...events].reverse(), [events]);
   const byState = data?.intents_by_state || {};
   const evidence = data?.evidence || {};
+  const explorationState = data?.exploration_state || {};
+  const attackerMode = String(data?.scan_engine || "") === "exploration";
 
   if (!scanId) return null;
   if (!data) {
@@ -176,7 +218,8 @@ export default function ExplorationGraphPanel({ scanId, scanStatus }) {
       </div>
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
         <span className="sk-mono" style={{ fontSize: 9, color: "var(--ink-muted)" }}>
-          planner {data.planner_enabled ? "LLM ativo" : "modo determinístico"}
+          {attackerMode ? "fluxo attacker — o grafo dirige o scan" : "pipeline faseado + grafo observador"}
+          {" · "}planner {data.planner_enabled ? "LLM ativo" : "modo determinístico"}
           {" · "}rodada {(data.exploration_state || {}).planner_round || 0}
           {(data.exploration_state || {}).stall_rounds ? ` · stall=${data.exploration_state.stall_rounds}` : ""}
         </span>
@@ -203,13 +246,38 @@ export default function ExplorationGraphPanel({ scanId, scanStatus }) {
           Gap report: {data.exploration_state.gap_report.message}
         </div>
       )}
+      {explorationState.settled_at && (
+        <div style={{
+          fontSize: 10, marginBottom: 8, borderRadius: 6, padding: "5px 8px",
+          color: explorationState.settled_reason === "all_goals_met" ? "var(--sev-low-solid)" : "var(--sev-medium-solid)",
+          border: `1px solid ${explorationState.settled_reason === "all_goals_met" ? "var(--sev-low-border)" : "var(--sev-medium-border)"}`,
+          background: explorationState.settled_reason === "all_goals_met" ? "var(--sev-low-bg)" : "var(--sev-medium-bg)",
+        }}>
+          {explorationState.settled_reason === "all_goals_met"
+            ? "Exploração assentada: todos os goals foram provados ou refutados — o grafo encerrou o scan."
+            : "Exploração assentada com gaps: a superfície esgotou sem prova adicional."}
+          {Array.isArray(explorationState.open_goals) && explorationState.open_goals.length > 0 && (
+            <span> Goals sem prova: {explorationState.open_goals.join(" · ")}</span>
+          )}
+          <span className="sk-mono" style={{ fontSize: 8.5 }}> ({explorationState.settled_at})</span>
+        </div>
+      )}
       <div style={{ display: "flex", gap: 4, marginBottom: 8, flexWrap: "wrap" }}>
+        {tabButton("attack", "Linha de ataque", attackLine.length)}
         {tabButton("goals", "Goals", goals.length)}
         {tabButton("intents", "Intents", intents.length)}
         {tabButton("facts", "Facts", facts.length)}
         {tabButton("todos", "Cadeia serial", todos.length)}
         {tabButton("events", "Eventos", events.length)}
       </div>
+
+      {section === "attack" && (
+        <div style={{ maxHeight: 340, overflowY: "auto" }}>
+          {attackLine.length ? attackLine.map((e) => <AttackLineRow key={e.id} event={e} />) : (
+            <Empty text="A linha de ataque nasce com o primeiro evento do grafo (recon bootstrap / rodada do planner)." />
+          )}
+        </div>
+      )}
 
       {section === "goals" && (
         <div>{goals.length ? goals.map((g) => <GoalRow key={g.id} goal={g} />) : <Empty text="Sem goals ainda — o tick do planner semeia os invariantes no próximo minuto." />}</div>

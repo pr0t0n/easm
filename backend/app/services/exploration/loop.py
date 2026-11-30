@@ -16,9 +16,11 @@ from datetime import datetime
 from typing import Any
 
 from app.models.models import ScanJob
+from app.services.exploration.admission import admit_intents
 from app.services.exploration.coverage_materializer import materialize_coverage_intents
 from app.services.exploration.executor import run_open_intents, sweep_zombie_intents
 from app.services.exploration.facts import last_fact_at
+from app.services.exploration.goals import open_goals
 from app.services.exploration.planner import (
     mark_triggers_processed,
     pending_triggers,
@@ -30,6 +32,104 @@ logger = logging.getLogger(__name__)
 ACTIVE_SCAN_STATUSES = {"running", "in_progress", "queued", "processing"}
 STALL_ROUND_LIMIT = 3
 EXECUTION_DRAIN_LIMIT = 2
+EXPLORATION_ENGINE = "exploration"
+
+
+def is_exploration_mode(job: ScanJob) -> bool:
+    """Fluxo attacker: o grafo é o motor do scan (sem pipeline faseado)."""
+    state = dict(job.state_data or {})
+    return str(state.get("scan_engine") or "") == EXPLORATION_ENGINE
+
+
+def _emit_recon_bootstrap(db, job: ScanJob, planner_round: int) -> list:
+    """Primeiro passo do fluxo attacker: recon da raiz alimenta a superfície.
+
+    Idempotente — só emite se não houver endpoints persistidos e nenhum intent
+    recon já criado para o scan.
+    """
+    from app.models.models import OffensiveEndpoint, ScanIntent
+
+    has_surface = (
+        db.query(OffensiveEndpoint)
+        .filter(OffensiveEndpoint.scan_job_id == int(job.id))
+        .count()
+    )
+    if has_surface:
+        return []
+    intents = (
+        db.query(ScanIntent)
+        .filter(ScanIntent.scan_job_id == int(job.id))
+        .all()
+    )
+    for existing in intents:
+        metadata = dict(existing.intent_metadata or {})
+        if str(metadata.get("type") or "") == "recon_bootstrap":
+            return []
+    base_url = str(job.target_query or "").strip()
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"http://{base_url}"
+    admitted, _ = admit_intents(
+        db,
+        int(job.id),
+        [{
+            "summary": f"recon bootstrap: mapear a superfície de {base_url}",
+            "surface": {"url": base_url, "method": "GET"},
+            "metadata": {"type": "recon_bootstrap"},
+        }],
+        owner="exploration-bootstrap",
+        planner_round=planner_round,
+    )
+    return admitted
+
+
+def _finalize_if_settled(db, job: ScanJob, *, stall_rounds: int) -> dict[str, Any]:
+    """Encerra o scan quando o grafo assenta — nunca finge progresso.
+
+    - Todos os goals provados (sem goals abertos) e fronteira vazia ⇒ completed.
+    - Stall persistente sem trabalho na fronteira ⇒ completed_with_gaps + gap
+      report honesto (o que ficou sem prova e por quê).
+    """
+    from app.models.models import ScanIntent
+
+    if job.status != "running":
+        return {"settled": False}
+    active = (
+        db.query(ScanIntent)
+        .filter(
+            ScanIntent.scan_job_id == int(job.id),
+            ScanIntent.state.in_(["open", "running"]),
+        )
+        .count()
+    )
+    if active:
+        return {"settled": False}
+
+    remaining_open = open_goals(db, int(job.id))
+    if not remaining_open:
+        job.status = "completed"
+        job.current_step = "Exploração concluída: todos os goals provados ou refutados"
+        _save_exploration_state(db, job, {
+            **_exploration_state(job),
+            "settled_at": datetime.now().isoformat(),
+            "settled_reason": "all_goals_met",
+        })
+        db.flush()
+        return {"settled": True, "outcome": "completed"}
+
+    if stall_rounds >= STALL_ROUND_LIMIT * 2:
+        open_list = [f"{g.vuln_class or 'invariant'} (medida parcial registrada)" for g in remaining_open][:10]
+        job.status = "completed_with_gaps"
+        job.current_step = "Exploração encerrada com gaps: superfície esgotada sem prova adicional"
+        _save_exploration_state(db, job, {
+            **_exploration_state(job),
+            "settled_at": datetime.now().isoformat(),
+            "settled_reason": "stall_without_frontier",
+            "open_goals": open_list,
+        })
+        db.flush()
+        return {"settled": True, "outcome": "completed_with_gaps", "open_goals": open_list}
+
+    return {"settled": False}
 
 
 def _active_scans(db) -> list[ScanJob]:
@@ -83,6 +183,10 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     """Um tick completo para um scan: triggers → planner → piso → execução."""
     facts_before = last_fact_at(db, int(job.id))
 
+    bootstrap: list = []
+    if is_exploration_mode(job):
+        bootstrap = _emit_recon_bootstrap(db, job, planner_round=0)
+
     triggers = pending_triggers(db, int(job.id))
     round_result = run_planner_round(db, job, triggers=triggers or None)
     if triggers:
@@ -96,6 +200,10 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     had_new_fact = facts_after is not None and facts_after != facts_before
     stall = _detect_stall(db, job, had_new_fact=had_new_fact)
 
+    settled: dict[str, Any] = {"settled": False}
+    if is_exploration_mode(job):
+        settled = _finalize_if_settled(db, job, stall_rounds=int(stall.get("stall_rounds") or 0))
+
     return {
         "scan_id": int(job.id),
         "planner_round": round_result.get("round"),
@@ -103,7 +211,9 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         "coverage_intents": len(coverage),
         "intents_executed": len(outcomes),
         "zombies_swept": len(swept),
+        "bootstrap_emitted": len(bootstrap),
         **stall,
+        **settled,
     }
 
 

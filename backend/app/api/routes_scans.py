@@ -2783,10 +2783,10 @@ def create_scan(
     initial_state = merge_api_scan_state(initial_state, api_scan_config)
     scan_engine = str(getattr(payload, "scan_engine", "") or "").strip().lower()
     if scan_engine:
-        if scan_engine not in {"operator", "langgraph"}:
+        if scan_engine not in {"operator", "langgraph", "exploration"}:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="scan_engine deve ser 'operator' ou 'langgraph'",
+                detail="scan_engine deve ser 'operator', 'langgraph' ou 'exploration'",
             )
         initial_state["scan_engine"] = scan_engine
     if auth_config:
@@ -2965,10 +2965,36 @@ def create_scan(
             metadata={"target": payload.target_query, "reason": compliance_status},
         )
 
+    # Fluxo attacker (exploration): o grafo é o motor — semeia os goals
+    # invariantes e o recon bootstrap, e NÃO entra no dispatcher do pipeline
+    # faseado. O loop exploration.planner.tick dirige o scan até assentar.
+    if scan_engine == "exploration" and job.status == "queued":
+        job.status = "running"
+        job.current_step = "Exploração dirigida pelo grafo: recon bootstrap"
     db.commit()
     db.refresh(job)
 
-    if compliance_status == "approved" and execution_plan != "internal_then_external":
+    if scan_engine == "exploration" and job.status == "running":
+        try:
+            from app.services.exploration.goals import seed_invariant_goals
+            from app.services.exploration.loop import _emit_recon_bootstrap
+
+            seed_invariant_goals(db, job)
+            _emit_recon_bootstrap(db, job, planner_round=0)
+            db.commit()
+        except Exception as exc:  # noqa: BLE001 — falha no seed não invalida o scan
+            db.rollback()
+            log_audit(
+                db,
+                event_type="scan.exploration_seed_failed",
+                message="Falha ao semear o grafo de exploração",
+                actor_user_id=current_user.id,
+                scan_job_id=job.id,
+                level="WARNING",
+                metadata={"error": str(exc)},
+            )
+
+    if compliance_status == "approved" and execution_plan != "internal_then_external" and scan_engine != "exploration":
         try:
             # A1 — respeita o limite de scans concorrentes: dispara se houver vaga,
             # senão deixa o scan aguardando (o promotor do watchdog o sobe depois).

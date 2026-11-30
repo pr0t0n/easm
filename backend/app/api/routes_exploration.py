@@ -103,6 +103,7 @@ def exploration_graph(
     return {
         "scan_id": scan.id,
         "status": scan.status,
+        "scan_engine": str((scan.state_data or {}).get("scan_engine") or "pipeline"),
         "goals": goals,
         "intents": [_intent_dict(i) for i in intents],
         "intents_by_state": state_counts,

@@ -487,3 +487,142 @@ def test_verify_finding_evidence_mecanico():
     assert out2["verified"] is False
     assert out2["reason"] == "no_proof_role_artifact"
     assert out2["evidence_limited"] is True
+
+
+
+# ── fluxo attacker (exploration-driven) ──────────────────────────────────────
+
+def _exploration_job(**kw):
+    base = dict(
+        id=1, status="running", state_data={"scan_engine": "exploration"},
+        target_query="http://example.test", current_step="",
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_recon_bootstrap_persiste_superficie_e_fact(monkeypatch):
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+
+    body = '<html><a href="/login.aspx">L</a><a href="/search?q=1">S</a>' \
+           '<form action="/post" method="POST"></form><a href="https://other.test/x">ext</a></html>'
+    fake_response = SimpleNamespace(
+        status_code=200,
+        headers={"server": "Microsoft-IIS/8.5", "content-type": "text/html", "x-powered-by": "ASP.NET"},
+        text=body,
+    )
+    monkeypatch.setattr("requests.get", lambda *a, **k: fake_response)
+
+    intent = _intent(intent_metadata={"type": "recon_bootstrap"}, surface={"url": "http://example.test"})
+    job = _exploration_job()
+    db = FakeDb({OffensiveEndpoint: []})
+    result = executor.run_recon_bootstrap(db, job, intent)
+
+    assert result["status"] == "ok"
+    assert result["endpoints_discovered"] == 4  # raiz + login + search + form (externo filtrado)
+    endpoints = [o for o in db.added if isinstance(o, OffensiveEndpoint)]
+    urls = {e.url for e in endpoints}
+    assert "http://example.test/login.aspx" in urls
+    assert "http://example.test/search?q=1" in urls
+    assert not any("other.test" in url for url in urls)  # fora do host autorizado
+    assert any(e.method == "POST" for e in endpoints)  # form capturou o method real
+    params = [o for o in db.added if isinstance(o, OffensiveParameter)]
+    assert any(p.name == "q" and p.location == "query" for p in params)
+    facts_gravados = [o for o in db.added if isinstance(o, ScanFact)]
+    assert len(facts_gravados) == 1
+    assert facts_gravados[0].negative is False
+    assert "Microsoft-IIS" in (facts_gravados[0].evidence or "")
+
+
+def test_recon_bootstrap_alvo_inalcancavel_vira_blocked(monkeypatch):
+    def _fail(*a, **k):
+        raise ConnectionError("refused")
+
+    monkeypatch.setattr("requests.get", _fail)
+    intent = _intent(intent_metadata={"type": "recon_bootstrap"}, surface={"url": "http://example.test"})
+    result = executor.run_recon_bootstrap(FakeDb(), _exploration_job(), intent)
+    assert "error" in result
+
+
+def test_execute_intent_recon_nao_marca_fact_negativo(monkeypatch):
+    monkeypatch.setattr(
+        executor, "run_recon_bootstrap",
+        lambda db, job, intent: {"status": "ok", "conclusion": "raiz 200; endpoints=3"},
+    )
+    job = _exploration_job()
+    db = FakeDb()
+    intent = _intent(state="running", intent_metadata={"type": "recon_bootstrap"})
+    outcome = executor.execute_intent(db, job, intent)
+    assert outcome["terminal"] == "done"
+    facts_gravados = [o for o in db.added if isinstance(o, ScanFact)]
+    assert facts_gravados and facts_gravados[0].negative is False
+
+
+def test_emit_recon_bootstrap_idempotente():
+    from app.models.models import OffensiveEndpoint, ScanIntent
+    from app.services.exploration import loop
+
+    job = _exploration_job()
+    db = FakeDb({OffensiveEndpoint: [], ScanIntent: []})
+    emitted = loop._emit_recon_bootstrap(db, job, planner_round=0)
+    assert len(emitted) == 1
+    metadata = dict(emitted[0].intent_metadata or {})
+    assert metadata.get("type") == "recon_bootstrap"
+    # Segunda chamada: o intent recon já existe → não reemite.
+    db.rows_by_model[ScanIntent] = [emitted[0]]
+    assert loop._emit_recon_bootstrap(db, job, planner_round=0) == []
+    # Com superfície já persistida → não emite mesmo sem intent recon.
+    db2 = FakeDb({
+        OffensiveEndpoint: [SimpleNamespace(id=1, scan_job_id=1)],
+        ScanIntent: [],
+    })
+    assert loop._emit_recon_bootstrap(db2, job, planner_round=0) == []
+
+
+def test_finalize_completed_quando_todos_goals_met():
+    from app.models.models import ScanIntent
+    from app.services.exploration import loop
+
+    job = _exploration_job()
+    db = FakeDb({ScanIntent: [], ScanGoal: []})
+    result = loop._finalize_if_settled(db, job, stall_rounds=0)
+    assert result == {"settled": True, "outcome": "completed"}
+    assert job.status == "completed"
+    assert job.state_data["exploration"]["settled_reason"] == "all_goals_met"
+
+
+def test_finalize_completed_with_gaps_em_stall_persistente():
+    from app.models.models import ScanIntent
+    from app.services.exploration import loop
+
+    job = _exploration_job()
+    db = FakeDb({
+        ScanIntent: [],
+        ScanGoal: [_goal(status="open", vuln_class="sqli")],
+    })
+    result = loop._finalize_if_settled(db, job, stall_rounds=6)
+    assert result["settled"] is True and result["outcome"] == "completed_with_gaps"
+    assert job.status == "completed_with_gaps"
+    assert job.state_data["exploration"]["open_goals"]
+
+
+def test_finalize_nao_settle_com_fronteira_ativa():
+    from app.models.models import ScanIntent
+    from app.services.exploration import loop
+
+    job = _exploration_job()
+    db = FakeDb({
+        ScanIntent: [_intent(state="open")],
+        ScanGoal: [_goal(status="open")],
+    })
+    result = loop._finalize_if_settled(db, job, stall_rounds=6)
+    assert result == {"settled": False}
+    assert job.status == "running"
+
+
+def test_is_exploration_mode_flag():
+    from app.services.exploration import loop
+
+    assert loop.is_exploration_mode(_exploration_job()) is True
+    assert loop.is_exploration_mode(_exploration_job(state_data={})) is False
+    assert loop.is_exploration_mode(_exploration_job(state_data={"scan_engine": "langgraph"})) is False
