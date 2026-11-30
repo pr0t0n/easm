@@ -30,6 +30,7 @@ from app.models.models import (
     ScanFact,
     ScanGoal,
     ScanIntent,
+    ScanJob,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +86,36 @@ def seed_invariant_goals(db, job) -> list[ScanGoal]:
         db.flush()
         created.append(goal)
     return created
+
+
+def seed_session_goal(db, job) -> list[ScanGoal]:
+    """Goal de habilitação: estabelecer identidade descartável autenticada.
+
+    Só nasce quando a superfície mostra registro/login (heurística mecânica) —
+    alvo sem auth não ganha goal impossível. Fecha quando o material de
+    sessão existe no state_data (aceitação mecânica, não declaração).
+    """
+    from app.services.exploration.session import registration_surface_exists
+
+    existing = {
+        str((g.acceptance or {}).get("type"))
+        for g in db.query(ScanGoal).filter(ScanGoal.scan_job_id == int(job.id)).all()
+    }
+    if "session_established" in existing:
+        return []
+    if not registration_surface_exists(db, int(job.id)):
+        return []
+    goal = ScanGoal(
+        scan_job_id=int(job.id),
+        text="Estabelecer identidade descartável (self-register) e sessão autenticada — habilita IDOR/BOLA/privesc/business logic",
+        vuln_class=None,
+        acceptance={"type": "session_established"},
+        status="open",
+        source="invariant",
+    )
+    db.add(goal)
+    db.flush()
+    return [goal]
 
 
 def _families_from_findings(findings: list[Finding]) -> dict[str, dict[str, Any]]:
@@ -148,6 +179,12 @@ def _families_for_surface(endpoints: list[OffensiveEndpoint], params_by_endpoint
             _add("broken_access_control", url, "superfície administrativa")
         if method in {"POST", "PUT", "PATCH", "DELETE"}:
             _add("csrf", url, "endpoint mutante")
+        # Superfície pós-login (descoberta pelo recon autenticado): referências
+        # a objetos do próprio usuário = território clássico de IDOR/BOLA.
+        tags = {str(t).lower() for t in (getattr(ep, "tags", None) or [])}
+        if "authenticated" in tags:
+            _add("idor", url, "superfície autenticada (objetos do próprio usuário)")
+            _add("bola_bfla", url, "superfície autenticada")
     return matches
 
 
@@ -245,6 +282,15 @@ def evaluate_goal_acceptance(db, goal: ScanGoal) -> tuple[float, bool]:
     acceptance = dict(goal.acceptance or {})
     acc_type = str(acceptance.get("type") or "")
     threshold = float(acceptance.get("threshold") or acceptance.get("min_observed_facts") or 1)
+
+    if acc_type == "session_established":
+        # Habilitação autenticada: fecha quando o material de sessão existe
+        # (self-register + login confirmados, token/cookie presente).
+        from app.services.exploration.session import get_session
+
+        job = db.query(ScanJob).filter(ScanJob.id == int(goal.scan_job_id)).first()
+        established = bool(job is not None and get_session(job))
+        return (100.0, True) if established else (0.0, False)
 
     if acc_type == "coverage_pct":
         total = db.query(OffensiveEndpoint).filter(OffensiveEndpoint.scan_job_id == int(goal.scan_job_id)).count()

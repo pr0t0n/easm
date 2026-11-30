@@ -88,6 +88,52 @@ def _emit_recon_bootstrap(db, job: ScanJob, planner_round: int) -> list:
     return admitted
 
 
+def _emit_session_bootstrap(db, job: ScanJob, planner_round: int) -> list:
+    """Habilitação de pentest real: superfície com registro/login e nenhuma
+    sessão ativa ⇒ self-register-probe mecânico (enablement, não teste
+    fabricado — sem identidade descartável nada autenticado existe).
+
+    Idempotente: uma sessão ativa, ou um intent self-register já emitido,
+    encerram o bootstrap. A recusa do alvo (registered:false) também encerra
+    — o fato negativo fica registrado e o grafo segue anônimo.
+    """
+    from app.models.models import ScanIntent
+    from app.services.exploration.session import get_session, registration_surface_exists
+
+    if get_session(job):
+        return []
+    if not registration_surface_exists(db, int(job.id)):
+        return []
+    intents = (
+        db.query(ScanIntent)
+        .filter(ScanIntent.scan_job_id == int(job.id))
+        .all()
+    )
+    for existing in intents:
+        metadata = dict(existing.intent_metadata or {})
+        action = dict(metadata.get("action") or {})
+        if str(metadata.get("type") or "") == "session_bootstrap" or str(action.get("tool") or "") == "self-register-probe":
+            return []
+    base_url = str(job.target_query or "").strip()
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"http://{base_url}"
+    admitted, _ = admit_intents(
+        db,
+        int(job.id),
+        [{
+            "summary": f"estabelecer identidade descartável e sessão autenticada em {base_url}",
+            "family_id": "auth_bypass",
+            "surface": {"url": base_url, "method": "GET"},
+            "action": {"tool": "self-register-probe", "target": base_url, "args": []},
+            "mechanism": "self-register-probe",
+            "metadata": {"type": "session_bootstrap"},
+        }],
+        owner="exploration-bootstrap",
+        planner_round=planner_round,
+    )
+    return admitted
+
+
 def _finalize_if_settled(db, job: ScanJob, *, stall_rounds: int) -> dict[str, Any]:
     """Encerra o scan quando o grafo assenta — nunca finge progresso.
 
@@ -190,8 +236,10 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     facts_before = last_fact_at(db, int(job.id))
 
     bootstrap: list = []
+    session_bootstrap: list = []
     if is_exploration_mode(job):
         bootstrap = _emit_recon_bootstrap(db, job, planner_round=0)
+        session_bootstrap = _emit_session_bootstrap(db, job, planner_round=0)
 
     triggers = pending_triggers(db, int(job.id))
     round_result = run_planner_round(db, job, triggers=triggers or None)
@@ -216,6 +264,7 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         "intents_executed": len(outcomes),
         "zombies_swept": len(swept),
         "bootstrap_emitted": len(bootstrap),
+        "session_bootstrap_emitted": len(session_bootstrap),
         **stall,
         **settled,
     }

@@ -46,7 +46,9 @@ from app.services.exploration.goals import (
     open_goals,
     prove_goal,
     seed_invariant_goals,
+    seed_session_goal,
 )
+from app.services.exploration.session import get_session
 
 logger = logging.getLogger(__name__)
 
@@ -336,12 +338,26 @@ def build_situational(db, job: ScanJob, *, triggers: list[ScanPlannerEvent] | No
         "intents_ativos": len(open_intents),
         "gatilhos": trigger_items,
         "evidencia": scan_evidence_role_summary(db, int(job.id)),
+        "sessao_autenticada": _session_summary(job),
         "families_validas": sorted({g.get("vuln_class") for g in goals if g.get("vuln_class")}),
         "familias_sugeridas_por_facts": _families_suggested_by_facts(facts),
         "superficie_conhecida": _surface_inventory(db, int(job.id)),
         "ferramentas_disponiveis": PLANNER_TOOL_CATALOG,
         "conhecimento_rag": _rag_knowledge_for_goals(db, int(job.id)),
         "rejeicoes_recentes": _recent_rejections(db, int(job.id)),
+    }
+
+
+def _session_summary(job: ScanJob) -> dict[str, Any]:
+    """Sessão descartável no situational: o planner precisa SABER que já roda
+    autenticado (idor/bola/privesc/business logic passam a fazer sentido)."""
+    session = get_session(job)
+    if not session:
+        return {"estabelecida": False}
+    return {
+        "estabelecida": True,
+        "login_endpoint": str(session.get("login_endpoint") or "")[:150],
+        "nota": "todas as acoes rodam autenticadas (Authorization/Cookie injetados no Kali)",
     }
 
 
@@ -416,6 +432,7 @@ def run_planner_round(
     round_no = _next_planner_round(db, job)
 
     seeded = seed_invariant_goals(db, job)
+    session_goals = seed_session_goal(db, job)
     materialized = materialize_family_goals(db, job)
 
     goals_proven: list[int] = []
@@ -474,7 +491,7 @@ def run_planner_round(
     return {
         "round": round_no,
         "llm_used": llm_used,
-        "goals_seeded": len(seeded),
+        "goals_seeded": len(seeded) + len(session_goals),
         "goals_materialized": len(materialized),
         "goals_proven": goals_proven,
         "recheck_intents": len(recheck_intents),

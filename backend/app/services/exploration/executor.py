@@ -23,6 +23,12 @@ from typing import Any
 
 from app.models.models import ScanIntent, ScanJob, ScanPlannerEvent
 from app.services.exploration.facts import record_fact
+from app.services.exploration.session import (
+    auth_context_from_session,
+    get_session,
+    parse_self_register_output,
+    save_session,
+)
 from app.services.exploration.signals import detect_security_controls, extract_signals
 
 logger = logging.getLogger(__name__)
@@ -118,6 +124,18 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
         intent_type = str(metadata.get("type") or "")
         if intent_type == "recon_bootstrap":
             result = run_recon_bootstrap(db, job, intent)
+        elif intent_type == "recon_auth":
+            # Re-crawl com a sessão descartável: a superfície pós-login é onde
+            # moram IDOR/BOLA/privesc/business logic.
+            session = get_session(job)
+            headers = dict((auth_context_from_session(session) or {}).get("headers") or {})
+            cookies = dict((auth_context_from_session(session) or {}).get("cookies") or {})
+            if cookies and not any(k.lower() == "cookie" for k in headers):
+                headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+            if not headers:
+                result = {"skipped": True, "reason": "no_session"}
+            else:
+                result = run_recon_bootstrap(db, job, intent, auth_headers=headers, tag="exploration_recon_auth")
         elif action and action.get("tool") and action.get("target"):
             result = run_kali_action(db, job, intent, action, execution_context=execution_context)
         elif family_id:
@@ -136,9 +154,16 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
     intent.blocked_reason = reason if terminal == "blocked" else None
     db.flush()
 
-    # recon_bootstrap: a descoberta em si é o resultado — não é "probe sem prova".
-    is_recon = str(dict(intent.intent_metadata or {}).get("type") or "") == "recon_bootstrap"
-    negative = terminal == "done" and not _has_proof(result) and not is_recon
+    # recon_bootstrap/recon_auth: a descoberta em si é o resultado; sessão
+    # estabelecida é habilitação — nenhum dos dois é "probe sem prova".
+    _intent_type = str(dict(intent.intent_metadata or {}).get("type") or "")
+    is_recon = _intent_type in {"recon_bootstrap", "recon_auth"}
+    negative = (
+        terminal == "done"
+        and not _has_proof(result)
+        and not is_recon
+        and not result.get("session_established")
+    )
     fact = record_fact(
         db,
         int(job.id),
@@ -216,6 +241,41 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
             planner_round=getattr(intent, "planner_round", None),
         )
 
+    # Sessão autenticada estabelecida: fact de habilitação + recon pós-login
+    # encadeado (a superfície autenticada é território novo para o grafo).
+    if result.get("session_established") and terminal == "done":
+        from app.services.exploration.admission import admit_intents
+
+        session = dict(result.get("session_established") or {})
+        session_fact = record_fact(
+            db,
+            int(job.id),
+            summary=(
+                f"[auth] sessão autenticada estabelecida via {str(session.get('login_endpoint') or 'login')[:120]} "
+                f"(conta descartável {str(session.get('email') or '')[:60]})"
+            ),
+            detail="Identidade descartável criada e login confirmado; ações seguintes rodam autenticadas",
+            confidence="observed",
+            negative=False,
+            intent_id=int(intent.id),
+            family_id=family_id or "auth_bypass",
+            emit_event=False,
+        )
+        intent.fact_ids = list(intent.fact_ids or []) + [int(session_fact.id)]
+        base_url = str(dict(intent.surface or {}).get("url") or getattr(job, "target_query", "") or "")
+        admit_intents(
+            db,
+            int(job.id),
+            [{
+                "summary": "recon autenticado: mapear a superfície pós-login com a sessão descartável",
+                "surface": {"url": base_url, "method": "GET"},
+                "metadata": {"type": "recon_auth"},
+                "depends_on_fact_ids": [int(session_fact.id)],
+            }],
+            owner="exploration-session",
+            planner_round=getattr(intent, "planner_round", None),
+        )
+
     db.add(ScanPlannerEvent(
         scan_job_id=int(job.id),
         kind="intent_done",
@@ -261,16 +321,25 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
     target = str(action.get("target") or "")
     args = [str(a) for a in (action.get("args") or [])]
 
+    # Sessão autenticada (identidade descartável estabelecida pelo grafo):
+    # TODA ação posterior roda autenticada — o runner injeta Authorization/
+    # Cookie no formato de cada ferramenta (nuclei -H, sqlmap --cookie,
+    # dalfox --header, katana -H…). Sem sessão, roda anônimo como antes.
+    skill_context: dict[str, Any] = {
+        "skill_id": f"exploration.intent.{intent.id}",
+        "family_id": str(intent.family_id or ""),
+    }
+    auth_context = auth_context_from_session(get_session(job))
+    if auth_context:
+        skill_context["auth_context"] = auth_context
+
     kres = execute_via_kali(
         tool,
         target,
         scan_id=int(job.id),
         max_wait=int(getattr(settings, "exploration_kali_max_wait_seconds", 240)),
         extra_args=args,
-        skill_context={
-            "skill_id": f"exploration.intent.{intent.id}",
-            "family_id": str(intent.family_id or ""),
-        },
+        skill_context=skill_context,
     )
 
     dispatch_error = str(kres.get("dispatch_error") or "")
@@ -310,10 +379,20 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
     if proofs and next_tool:
         chain = {"tool": next_tool, "target": target, "confirmed_by": tool}
 
+    # Identidade descartável: o self-register-probe retorna JSON com a conta
+    # criada + token/cookie de login — capturar aqui habilita TODO o resto do
+    # grafo a rodar autenticado (e destrava o recon pós-login).
+    session_established: dict[str, Any] | None = None
+    if tool == "self-register-probe" and status == "executed":
+        parsed_session = parse_self_register_output(stdout)
+        if parsed_session and parsed_session.get("logged_in"):
+            session_established = save_session(db, job, parsed_session, intent_id=int(intent.id))
+
     signal_lines = [line for line in stdout.splitlines() if line.strip()][:3]
     conclusion = (
         f"{tool} em {target}: {status}"
         + (f" em {int(duration)}s" if isinstance(duration, (int, float)) else "")
+        + (" | sessão autenticada estabelecida" if session_established else "")
         + (f" | {' / '.join(line.strip()[:120] for line in signal_lines)}" if signal_lines else "")
     )
     return {
@@ -326,6 +405,7 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         "signals": signals,
         "controls": controls,
         "chain": chain,
+        "session_established": session_established,
     }
 
 
@@ -564,11 +644,80 @@ def _normalized(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", query, ""))
 
 
-def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
-    """Recon dirigido pelo grafo: raiz + crawl raso (1 nível) das páginas
+def _merge_discovered_urls(stdout: str, base_host: str, links: dict[str, str]) -> int:
+    """Merge URLs descobertas por ferramentas Kali (katana/gau) no mapa.
+
+    Só mesmos host, esquema http(s), assets estáticos fora — mesma disciplina
+    do crawl BFS. Retorna quantas URLs novas entraram.
+    """
+    from urllib.parse import urlparse
+
+    added = 0
+    for line in str(stdout or "").splitlines():
+        url = line.strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        url = url.split("#", 1)[0]
+        parsed = urlparse(url)
+        if (parsed.hostname or "") != base_host:
+            continue
+        if parsed.path.lower().endswith(_STATIC_PAGE_EXT):
+            continue
+        if url in links or len(links) >= RECON_MAX_ENDPOINTS:
+            continue
+        links[url] = "GET"
+        added += 1
+    return added
+
+
+def _deep_discovery_via_kali(db, job: ScanJob, base_url: str, base_host: str, links: dict[str, str]) -> dict[str, int]:
+    """Recon profundo com as ferramentas de descoberta do Kali.
+
+    O crawl BFS regex-based não vê SPA/JS-renderizado nem URLs históricas:
+    - katana (headless): crawl renderizando JS — descobre rotas de SPA;
+    - gau (wayback/commoncrawl): URLs históricas, muitas com parâmetros
+      (é onde moram os endpoints esquecidos que ninguém mais testa).
+    Budgets apertados para não travar o tick; falha de uma não impede a outra.
+    """
+    from app.services.kali_executor import execute_via_kali
+
+    stats = {"katana_urls": 0, "gau_urls": 0}
+    for tool, max_wait in (("katana", 150), ("gau", 90)):
+        if len(links) >= RECON_MAX_ENDPOINTS:
+            break
+        try:
+            result = execute_via_kali(
+                tool,
+                base_url,
+                scan_id=int(job.id),
+                max_wait=max_wait,
+                skill_context={"skill_id": "exploration.recon.deep", "family_id": ""},
+            )
+        except Exception:  # noqa: BLE001 — descoberta profunda nunca derruba o recon
+            logger.debug("deep discovery %s falhou", tool, exc_info=True)
+            continue
+        if str(result.get("status") or "") != "executed":
+            continue
+        stats[f"{tool}_urls"] = _merge_discovered_urls(str(result.get("stdout") or ""), base_host, links)
+    return stats
+
+
+def run_recon_bootstrap(
+    db,
+    job: ScanJob,
+    intent: ScanIntent,
+    *,
+    auth_headers: dict[str, str] | None = None,
+    tag: str = "exploration_recon",
+) -> dict[str, Any]:
+    """Recon dirigido pelo grafo: raiz + crawl BFS de TODAS as páginas
     internas, com extração de forms e campos — a superfície real que o
     planner usa para mirar (login POST com username/password, buscas
     parametrizadas, etc.). Restrito ao host do alvo autorizado.
+
+    Com ``auth_headers`` (recon autenticado pós-login), o mesmo crawl roda
+    com a sessão descartável e os endpoints novos são marcados
+    ``authenticated`` — território de IDOR/BOLA/privesc.
     """
     import requests
     from urllib.parse import urljoin, urlparse, parse_qsl
@@ -583,7 +732,7 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
     base_host = urlparse(base_url).hostname or ""
 
     try:
-        response = requests.get(base_url, timeout=RECON_TIMEOUT_SECONDS, allow_redirects=True)
+        response = requests.get(base_url, timeout=RECON_TIMEOUT_SECONDS, allow_redirects=True, headers=auth_headers or {})
     except Exception as exc:  # noqa: BLE001 — alvo inalcançável é razão de blocked
         return {"error": f"recon probe falhou: {type(exc).__name__}: {str(exc)[:120]}"}
 
@@ -621,7 +770,7 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
             continue
         visited.add(page)
         try:
-            sub = requests.get(page, timeout=RECON_TIMEOUT_SECONDS, allow_redirects=True)
+            sub = requests.get(page, timeout=RECON_TIMEOUT_SECONDS, allow_redirects=True, headers=auth_headers or {})
         except Exception:  # noqa: BLE001 — página individual falha sem derrubar o recon
             continue
         if "html" not in str(sub.headers.get("content-type") or "").lower():
@@ -632,6 +781,13 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         for new_url, new_method in links.items():
             if new_url not in before and new_method == "GET" and new_url not in visited:
                 queue.append(new_url)
+
+    # Recon profundo: crawl BFS regex não vê SPA/JS nem URLs históricas —
+    # katana (headless) e gau (wayback) completam o mapa. Só no recon anônimo
+    # inicial; o recon autenticado reusa o BFS com a sessão (custo/benefício).
+    deep_stats = {"katana_urls": 0, "gau_urls": 0}
+    if not auth_headers:
+        deep_stats = _deep_discovery_via_kali(db, job, base_url, base_host, links)
 
     # Dedupe contra endpoints já persistidos (constraint scan+method+url+auth).
     existing = {
@@ -656,7 +812,7 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
             source_tool="exploration-recon",
             discovered_from=base_url[:4000],
             confidence=70,
-            tags=["exploration_recon"],
+            tags=[tag] + (["authenticated"] if auth_headers else []),
         )
         db.add(endpoint)
         db.flush()
@@ -689,10 +845,12 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         db,
         int(job.id),
         summary=(
-            f"recon: raiz {base_url} HTTP {status_code}; "
+            f"recon{' autenticado' if auth_headers else ''}: raiz {base_url} HTTP {status_code}; "
             f"{len(evidence_headers)} headers de fingerprint; "
             f"{endpoints_created} endpoints/{params_created} parâmetros descobertos "
-            f"({pages_crawled} páginas crawladas)"
+            f"({pages_crawled} páginas crawladas"
+            + (f", katana +{deep_stats['katana_urls']}, gau +{deep_stats['gau_urls']}" if not auth_headers else "")
+            + ")"
         ),
         detail=_json.dumps({
             "url": base_url,
@@ -702,6 +860,9 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
             "endpoints_discovered": endpoints_created,
             "params_discovered": params_created,
             "pages_crawled": pages_crawled,
+            "authenticated": bool(auth_headers),
+            "katana_urls": deep_stats["katana_urls"],
+            "gau_urls": deep_stats["gau_urls"],
         })[:3900],
         evidence=_json.dumps({"http": {"status": status_code, "headers": evidence_headers}})[:3900],
         confidence="observed",
@@ -714,8 +875,9 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         "status": "ok",
         "conclusion": (
             f"raiz HTTP {status_code} ({content_type or 'sem content-type'}); "
-            f"endpoints={endpoints_created} params={params_created} pages={pages_crawled}; "
-            f"server={evidence_headers.get('server', 'n/a')}"
+            f"endpoints={endpoints_created} params={params_created} pages={pages_crawled}"
+            + (f" katana+{deep_stats['katana_urls']} gau+{deep_stats['gau_urls']}" if not auth_headers else " autenticado")
+            + f"; server={evidence_headers.get('server', 'n/a')}"
         ),
         "endpoints_discovered": endpoints_created,
         "params_discovered": params_created,

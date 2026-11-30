@@ -613,6 +613,150 @@ def test_execute_intent_prova_confirmada_emite_cadeia_de_profundidade(monkeypatc
     assert chained[0].owner == "exploration-depth"
 
 
+# ── session (identidade descartável + recon autenticado) ─────────────────────
+
+def test_parse_self_register_output_extrai_sessao():
+    from app.services.exploration import session as sess
+
+    stdout = 'ruído da tool\n{\n  "registered": true,\n  "email": "pentest.x@scriptkiddo.test",\n  "password": "P123!9",\n  "logged_in": true,\n  "login_endpoint": "http://t/rest/user/login",\n  "auth_token": "eyJabc",\n  "set_cookie": "token=eyJabc; Path=/"\n}'
+    parsed = sess.parse_self_register_output(stdout)
+    assert parsed and parsed["logged_in"] is True
+    assert parsed["auth_token"] == "eyJabc"
+    assert sess.parse_self_register_output('{"registered": false}') is None
+    assert sess.parse_self_register_output("sem json") is None
+
+
+def test_auth_context_from_session_formato_kali_executor():
+    from app.services.exploration import session as sess
+
+    ctx = sess.auth_context_from_session({
+        "logged_in": True, "auth_token": "tok123", "set_cookie": "session=abc; Path=/",
+    })
+    assert ctx["headers"]["Authorization"] == "Bearer tok123"
+    assert ctx["cookies"] == {"session": "abc"}
+    assert sess.auth_context_from_session(None) == {}
+    assert sess.auth_context_from_session({"logged_in": False}) == {}
+
+
+def test_get_session_exige_login_e_material():
+    from app.services.exploration import session as sess
+
+    job = SimpleNamespace(state_data={"exploration": {"session": {
+        "logged_in": True, "auth_token": "tok",
+    }}})
+    assert sess.get_session(job)["auth_token"] == "tok"
+    job_sem_login = SimpleNamespace(state_data={"exploration": {"session": {"logged_in": False}}})
+    assert sess.get_session(job_sem_login) is None
+    assert sess.get_session(SimpleNamespace(state_data={})) is None
+
+
+def test_registration_surface_exists_heuristica():
+    from app.models.models import OffensiveEndpoint
+    from app.services.exploration import session as sess
+
+    db = FakeDb({OffensiveEndpoint: [SimpleNamespace(url="http://t/login.aspx")]})
+    assert sess.registration_surface_exists(db, 1) is True
+    db_vazio = FakeDb({OffensiveEndpoint: [SimpleNamespace(url="http://t/about")]})
+    assert sess.registration_surface_exists(db_vazio, 1) is False
+
+
+def test_goal_session_established_aceitacao_mecanica():
+    from app.models.models import ScanJob
+
+    goal = _goal(acceptance={"type": "session_established"}, vuln_class=None)
+    job = SimpleNamespace(id=1, state_data={"exploration": {"session": {
+        "logged_in": True, "auth_token": "tok",
+    }}})
+    db = FakeDb({ScanJob: [job]})
+    measured, met = goals.evaluate_goal_acceptance(db, goal)
+    assert met and measured == 100.0
+    db_sem = FakeDb({ScanJob: [SimpleNamespace(id=1, state_data={})]})
+    assert goals.evaluate_goal_acceptance(db_sem, goal) == (0.0, False)
+
+
+def test_run_kali_action_injeta_auth_context_quando_sessao(monkeypatch):
+    import app.services.kali_executor as kx
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: captured.update(kwargs) or {
+            "status": "executed", "command": "x", "stdout": "ok", "duration_seconds": 1.0,
+        },
+    )
+    job = SimpleNamespace(id=1, state_data={"exploration": {"session": {
+        "logged_in": True, "auth_token": "tok123", "set_cookie": "session=abc; Path=/",
+    }}})
+    intent = _intent(
+        state="running", family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/a?id=1", "args": []}},
+    )
+    executor.run_kali_action(FakeDb(), job, intent, intent.intent_metadata["action"])
+    ctx = captured["skill_context"]["auth_context"]
+    assert ctx["headers"]["Authorization"] == "Bearer tok123"
+    assert ctx["cookies"] == {"session": "abc"}
+
+
+def test_run_kali_action_sem_sessao_roda_anonimo(monkeypatch):
+    import app.services.kali_executor as kx
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: captured.update(kwargs) or {
+            "status": "executed", "command": "x", "stdout": "ok", "duration_seconds": 1.0,
+        },
+    )
+    job = SimpleNamespace(id=1, state_data={})
+    intent = _intent(
+        state="running", family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/a?id=1", "args": []}},
+    )
+    executor.run_kali_action(FakeDb(), job, intent, intent.intent_metadata["action"])
+    assert "auth_context" not in captured["skill_context"]
+
+
+def test_self_register_probe_estabelece_sessao_e_emite_recon_auth(monkeypatch):
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": "probe",
+            "stdout": '{"registered": true, "email": "p@scriptkiddo.test", "password": "x", '
+                      '"logged_in": true, "login_endpoint": "http://t/login", "auth_token": "tok"}',
+            "duration_seconds": 2.0,
+        },
+    )
+    job = SimpleNamespace(id=1, state_data={"scan_engine": "exploration"}, target_query="http://t")
+    intent = _intent(
+        state="running", family_id="auth_bypass", surface={"url": "http://t"},
+        intent_metadata={"type": "kali_action", "action": {"tool": "self-register-probe", "target": "http://t", "args": []}},
+    )
+    db = FakeDb()
+    out = executor.execute_intent(db, job, intent)
+    assert out["terminal"] == "done"
+    session = job.state_data["exploration"]["session"]
+    assert session["logged_in"] is True and session["auth_token"] == "tok"
+    chained = [o for o in db.added if isinstance(o, ScanIntent)]
+    assert len(chained) == 1
+    assert chained[0].intent_metadata["type"] == "recon_auth"
+    facts_created = [o for o in db.added if isinstance(o, ScanFact)]
+    assert any("sessão autenticada estabelecida" in str(f.summary or "") for f in facts_created)
+    assert all(not f.negative for f in facts_created)
+
+
+def test_merge_discovered_urls_filtra_host_e_estaticos():
+    links: dict = {}
+    added = executor._merge_discovered_urls(
+        "http://t/a?id=1\nhttp://t/app.js\nhttps://evil.test/x\nhttp://t/b\nnão-url",
+        "t",
+        links,
+    )
+    assert added == 2
+    assert "http://t/a?id=1" in links and "http://t/b" in links
+
+
 def test_zombie_sweep_marca_exhausted():
     old = datetime.now() - timedelta(minutes=45)
     zombie = _intent(id=7, state="running", updated_at=old, created_at=old)
@@ -703,6 +847,8 @@ def test_recon_bootstrap_persiste_superficie_e_fact(monkeypatch):
         text=body,
     )
     monkeypatch.setattr("requests.get", lambda *a, **k: fake_response)
+    # Deep discovery (katana/gau) não pode tocar o runner real no teste
+    monkeypatch.setattr(executor, "_deep_discovery_via_kali", lambda *a, **k: {"katana_urls": 0, "gau_urls": 0})
 
     intent = _intent(intent_metadata={"type": "recon_bootstrap"}, surface={"url": "http://example.test"})
     job = _exploration_job()
