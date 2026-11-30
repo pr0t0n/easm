@@ -115,6 +115,8 @@ Regras duras:
 4. ACAO OBRIGATORIA: action.tool DEVE ser um nome EXATO de
    "ferramentas_disponiveis" e action.target DEVE ser uma URL concreta de
    "superficie_conhecida" (ou a raiz do alvo). NUNCA invente tool ou URL.
+   action.args aceita APENAS valores posicionais (wordlist, payload) — NUNCA
+   flags (-x, --foo): a invocacao correta ja esta no perfil da ferramenta.
 5. CONHECIMENTO: "conhecimento_rag" traz o que milhares de relatorios H1
    consolidaram por familia (tools/tecnicas que mais funcionam) — use para
    escolher tool e mecanismo.

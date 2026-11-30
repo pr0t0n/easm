@@ -207,7 +207,14 @@ def validate_action(db, scan_job_id: int, raw: dict[str, Any]) -> tuple[dict[str
     if not _target_in_scope(db, scan_job_id, target):
         return None, "target_out_of_scope"
     raw_args = action.get("args")
-    args = [str(a)[:120] for a in (raw_args if isinstance(raw_args, list) else [])][:8]
+    # O LLM não inventa flags: o perfil da ferramenta no runner já codifica a
+    # invocação correta — flags alucinadas quebram a execução ("flag provided
+    # but not defined"). Passam só valores posicionais (wordlist, payload…).
+    args = [
+        str(a)[:120]
+        for a in (raw_args if isinstance(raw_args, list) else [])
+        if not str(a).strip().startswith("-")
+    ][:8]
     return {"tool": tool, "target": target[:2000], "args": args}, None
 
 
@@ -295,7 +302,10 @@ def admit_intents(
                 continue
             retry_count = total_retries + 1
 
-        if _semantic_duplicate(db, scan_job_id, family_id, summary):
+        if _semantic_duplicate(db, scan_job_id, family_id, summary) and not (continue_count or retry_count):
+            # Dedup semântico barra TRABALHO NOVO duplicado — retry de blocked
+            # e continue de exhausted são caminhos legítimos já limitados por
+            # quota própria; não devem morrer aqui.
             rejected.append({"summary": summary[:200], "reason": "semantic_duplicate"})
             continue
 

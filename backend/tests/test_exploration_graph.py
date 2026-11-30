@@ -270,13 +270,15 @@ def test_admission_acao_valida_grava_action_e_tool_na_assinatura():
     db = FakeDb({ScanJob: [job]})
     base = {"summary": "xss na busca", "family_id": "xss", "surface": {"url": "http://t/a?x=1"}}
     admitted1, rejected1 = _admit(db, [
-        {**base, "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": ["-b", "xss"]}},
+        {**base, "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": ["-b", "payload1"]}},
     ])
     assert not rejected1 and len(admitted1) == 1
     meta = dict(admitted1[0].intent_metadata or {})
     assert meta["type"] == "kali_action"
     assert meta["action"]["tool"] == "dalfox"
-    assert meta["action"]["args"] == ["-b", "xss"]
+    # flags alucinadas pelo LLM são removidas (o perfil codifica a invocação);
+    # valores posicionais passam
+    assert meta["action"]["args"] == ["payload1"]
     # mesma superfície com OUTRA tool gera assinatura DIFERENTE (depth-first
     # por mecanismo — o FakeDb ignora filtros, então a prova é na assinatura)
     sig_nuclei = admission.intent_signature("xss", base["surface"], tool="nuclei-xss")
