@@ -81,6 +81,35 @@ def seed_invariant_goals(db, job) -> list[ScanGoal]:
     return created
 
 
+def _families_from_findings(findings: list[Finding]) -> dict[str, dict[str, Any]]:
+    """Deriva famílias a partir dos findings já observados (o 'cheiro').
+
+    Reusa ``classify_family`` — a mesma regra que classifica findings no resto
+    do backend — para que um achado como "IIS 7.5 FastCGI RCE" vire um family
+    goal de ``rce`` e dispare cobertura determinística, mesmo sem LLM forte.
+    """
+    from app.services.vuln_family import FAMILY_LABELS, classify_family
+
+    matches: dict[str, dict[str, Any]] = {}
+    for finding in findings:
+        details = dict(finding.details or {})
+        family = classify_family(
+            title=str(finding.title or ""),
+            tool=str(finding.tool or ""),
+            owasp=str(details.get("owasp_category") or details.get("owasp") or ""),
+            cve=str(details.get("cve_id") or details.get("cve") or ""),
+            learning_family=str(details.get("vuln_family") or details.get("learning_family") or ""),
+        )
+        if not family or family == "outros" or family not in FAMILY_LABELS:
+            continue
+        url = str(details.get("url") or details.get("endpoint") or "")[:400]
+        bucket = matches.setdefault(family, {"urls": [], "reasons": set()})
+        if url and len(bucket["urls"]) < 10 and url not in bucket["urls"]:
+            bucket["urls"].append(url)
+        bucket["reasons"].add(f"finding observado: {str(finding.title or '')[:80]}")
+    return matches
+
+
 def _families_for_surface(endpoints: list[OffensiveEndpoint], params_by_endpoint: dict[int, list[OffensiveParameter]]) -> dict[str, dict[str, Any]]:
     """Regra mecânica superfície → famílias, com as evidências (urls) usadas."""
     matches: dict[str, dict[str, Any]] = {}
@@ -117,7 +146,7 @@ def _families_for_surface(endpoints: list[OffensiveEndpoint], params_by_endpoint
 
 
 def materialize_family_goals(db, job) -> list[ScanGoal]:
-    """Materializa goals de família a partir da superfície (idempotente)."""
+    """Materializa goals de família a partir da superfície e dos findings (idempotente)."""
     endpoints = (
         db.query(OffensiveEndpoint)
         .filter(OffensiveEndpoint.scan_job_id == int(job.id))
@@ -125,18 +154,30 @@ def materialize_family_goals(db, job) -> list[ScanGoal]:
         .limit(500)
         .all()
     )
-    if not endpoints:
-        return []
-    params = (
-        db.query(OffensiveParameter)
-        .filter(OffensiveParameter.scan_job_id == int(job.id))
+    params_by_endpoint: dict[int, list[OffensiveParameter]] = {}
+    if endpoints:
+        params = (
+            db.query(OffensiveParameter)
+            .filter(OffensiveParameter.scan_job_id == int(job.id))
+            .all()
+        )
+        for param in params:
+            params_by_endpoint.setdefault(int(param.endpoint_id), []).append(param)
+
+    matches = _families_for_surface(endpoints, params_by_endpoint) if endpoints else {}
+    findings = (
+        db.query(Finding)
+        .filter(Finding.scan_job_id == int(job.id))
+        .order_by(Finding.id.asc())
+        .limit(500)
         .all()
     )
-    params_by_endpoint: dict[int, list[OffensiveParameter]] = {}
-    for param in params:
-        params_by_endpoint.setdefault(int(param.endpoint_id), []).append(param)
-
-    matches = _families_for_surface(endpoints, params_by_endpoint)
+    for family_id, info in _families_from_findings(findings).items():
+        bucket = matches.setdefault(family_id, {"urls": [], "reasons": set()})
+        for url in info["urls"]:
+            if len(bucket["urls"]) < 10 and url not in bucket["urls"]:
+                bucket["urls"].append(url)
+        bucket["reasons"].update(info["reasons"])
     existing = {
         str(g.vuln_class)
         for g in db.query(ScanGoal).filter(
@@ -148,9 +189,14 @@ def materialize_family_goals(db, job) -> list[ScanGoal]:
         if family_id in existing:
             continue
         win_conditions = _family_win_conditions_with_db(db, family_id)
+        urls = info.get("urls") or []
+        if urls:
+            text = f"Provar ou refutar {family_id} na superfície observada ({len(urls)} alvos amostra)"
+        else:
+            text = f"Provar ou refutar {family_id} a partir dos findings observados"
         goal = ScanGoal(
             scan_job_id=int(job.id),
-            text=f"Provar ou refutar {family_id} na superfície observada ({len(info['urls'])} alvos amostra)",
+            text=text,
             vuln_class=family_id,
             acceptance={
                 "type": "family_probe",

@@ -117,6 +117,16 @@ def _semantic_duplicate(db, scan_job_id: int, family_id: str | None, summary: st
     return False
 
 
+def _canonical_family_ids() -> set[str]:
+    """Famílias válidas conhecidas — fail-open se o catálogo não importar."""
+    try:
+        from app.services.test_families import CANONICAL_FAMILY_IDS
+
+        return {str(f).lower() for f in CANONICAL_FAMILY_IDS}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
 def admit_intents(
     db,
     scan_job_id: int,
@@ -143,6 +153,11 @@ def admit_intents(
         summary = str(raw.get("summary") or "").strip()[:2000]
         if not summary:
             rejected.append({"summary": "", "reason": "empty_summary"})
+            continue
+
+        canonical = _canonical_family_ids()
+        if family_id and canonical and family_id not in canonical:
+            rejected.append({"summary": summary[:200], "reason": "invalid_family"})
             continue
 
         if signature in seen_in_batch:

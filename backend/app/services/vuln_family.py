@@ -74,6 +74,7 @@ _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
     (("sql injection", "sqli", "sql-injection"), "sqli"),
     (("remote code execution", "command injection", "rce", "code execution", "os command"), "rce"),
     (("server-side request forgery", "ssrf"), "ssrf"),
+    (("template injection", "ssti", "jinja2 injection", "freemarker", "twig injection"), "ssti"),
     (("insecure direct object", "idor"), "idor"),
     (("cross-site request forgery", "csrf"), "csrf"),
     (("local file inclusion", "remote file inclusion", "lfi", "rfi", "file inclusion"), "lfri"),
@@ -157,7 +158,7 @@ def classify_family(
     título/tipo > CVE (dependência vulnerável) > pista de ferramenta > 'outros'.
     """
     if learning_family and learning_family in FAMILY_LABELS:
-        return learning_family
+        return _canonical(learning_family)
 
     hay = f"{title or ''} {owasp or ''}".lower()
     for needles, fam in _KEYWORD_RULES:
@@ -168,22 +169,35 @@ def classify_family(
             # header como família rce → floor critical + CVSS 9.8 (scan #3).
             if len(needle) <= 4 and needle.isalnum():
                 if _re_title.search(rf"\b{_re_title.escape(needle)}\b", hay):
-                    return fam
+                    return _canonical(fam)
             elif needle in hay:
-                return fam
+                return _canonical(fam)
 
     if cve and str(cve).upper().startswith("CVE-"):
         return "vulnerable_dependency"
 
     t = str(tool or "").lower().strip()
     if t in _TOOL_HINTS:
-        return _TOOL_HINTS[t]
+        return _canonical(_TOOL_HINTS[t])
     # nuclei genérico com CVE no título já tratado; fallback por prefixo
     for prefix, fam in _TOOL_HINTS.items():
         if t and t.startswith(prefix):
-            return fam
+            return _canonical(fam)
 
     return "outros"
+
+
+def _canonical(family_id: str) -> str:
+    """Resolve ids legados (tls_ssl→tls_certificate, lfi→lfri…) para o canônico.
+
+    Fail-open: se test_families não estiver disponível, devolve o id original.
+    """
+    try:
+        from app.services.test_families import canonical_family_id
+
+        return canonical_family_id(family_id)
+    except Exception:  # noqa: BLE001
+        return str(family_id or "outros")
 
 
 def family_label(family_id: str | None) -> str:

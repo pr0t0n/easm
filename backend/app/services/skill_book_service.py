@@ -246,6 +246,7 @@ FAMILY_SURFACE_KINDS: dict[str, list[str]] = {
     "sqli": ["parameterized_get", "post_form", "api_json"],
     "nosql_injection": ["parameterized_get", "post_form", "api_json"],
     "xss": ["parameterized_get", "post_form", "api_json"],
+    "ssti": ["parameterized_get", "post_form", "api_json"],
     "rce": ["parameterized_get", "post_form", "api_json"],
     "lfri": ["parameterized_get", "file_params"],
     "path_traversal": ["parameterized_get", "file_params"],
@@ -255,6 +256,15 @@ FAMILY_SURFACE_KINDS: dict[str, list[str]] = {
     "csrf": ["post_forms"],
     "header_injection": ["parameterized_get", "headers"],
     "http_request_smuggling": ["base_url"],
+    # Famílias de superfície HTTP base: a manifestação natural é a raiz do alvo
+    # (headers, banners, fingerprint) — sem endpoint parametrizado elas nunca
+    # resolvem superfície e morrem com skipped:no_surface (facts negativos mudos).
+    "info_exposure": ["base_url", "headers"],
+    "security_headers": ["base_url", "headers"],
+    "vulnerable_dependency": ["base_url"],
+    "misconfiguration": ["base_url", "headers"],
+    "tls_certificate": ["base_url"],
+    "dos": ["base_url"],
     "jwt_oauth": ["auth_endpoints"],
     "weak_encoding": ["auth_endpoints"],
     "auth_bypass": ["auth_endpoints", "admin_paths"],
@@ -280,6 +290,7 @@ _DEFAULT_SURFACE_KINDS = ["parameterized_get", "post_form"]
 FAMILY_CHAIN_TAGS: dict[str, list[str]] = {
     "sqli": ["sql_injection_parameter", "database_schema_mapped"],
     "xss": ["xss_found"],
+    "ssti": ["ssti_found"],
     "ssrf": ["ssrf_found"],
     "rce": ["rce_found"],
     "lfri": ["lfi_found"],
@@ -299,6 +310,8 @@ FAMILY_CHAIN_TAGS: dict[str, list[str]] = {
     "file_upload": ["upload_endpoint_found"],
     "weak_encoding": ["weak_crypto"],
     "subdomain_takeover": ["subdomain_takeover_candidate"],
+    "misconfiguration": ["misconfig_found"],
+    "tls_certificate": ["tls_weak"],
 }
 
 # Profiles que NÃO são ferramentas Kali (probes python/backend) — o runner

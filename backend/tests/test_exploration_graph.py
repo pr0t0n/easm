@@ -83,6 +83,12 @@ class FakeDb:
     def refresh(self, obj):
         return None
 
+    def commit(self):
+        self.flush()
+
+    def rollback(self):
+        return None
+
 
 def _goal(**kw):
     base = dict(
@@ -210,6 +216,16 @@ def test_admission_loop_detector_bloqueia_permanente():
     assert rejected[0]["reason"] == "loop_detected"
 
 
+def test_admission_rejeita_familia_invalida():
+    db = FakeDb()
+    admitted, rejected = _admit(db, [
+        {"summary": "eco de goal", "family_id": "1", "surface": {"url": "http://t/a"}},
+        {"summary": "familia valida", "family_id": "sqli", "surface": {"url": "http://t/b"}},
+    ])
+    assert len(admitted) == 1
+    assert rejected[0]["reason"] == "invalid_family"
+
+
 def test_admission_quota_de_rodada():
     db = FakeDb()
     admitted, rejected = _admit(db, [
@@ -231,6 +247,56 @@ def test_families_for_surface_regra_mecanica():
     assert "bola_bfla" in matches and "idor" in matches
     assert "sqli" in matches and "xss" in matches
     assert "csrf" in matches  # POST mutante
+
+
+def test_families_from_findings_deriva_cheiro():
+    finding_rce = SimpleNamespace(
+        id=1, title="IIS 7.5 FastCGI RCE (CVE-2010-3972)", tool="nuclei",
+        details={"cve_id": "CVE-2010-3972", "url": "http://t/"},
+    )
+    finding_dep = SimpleNamespace(
+        id=2, title="Apache outdated", tool="nuclei",
+        details={"cve_id": "CVE-2009-0224"},
+    )
+    finding_generico = SimpleNamespace(id=3, title="Info gathering note", tool="httpx", details={})
+    matches = goals._families_from_findings([finding_rce, finding_dep, finding_generico])
+    assert "rce" in matches
+    assert any("IIS 7.5" in reason for reason in matches["rce"]["reasons"])
+    assert matches["rce"]["urls"] == ["http://t/"]
+    # CVE sem palavra-chave de família → vulnerable_dependency
+    assert "vulnerable_dependency" in matches
+    # Finding sem sinal classificável não materializa família
+    assert len(matches) == 2
+
+
+def test_families_suggested_by_facts_deriva_familia():
+    from app.services.exploration import planner
+
+    facts = [
+        {"family_id": "rce", "summary": "template IIS FastCGI matched"},
+        {"family_id": "", "summary": "reflected XSS marker in response body"},
+        {"family_id": "", "summary": "generic observation"},
+    ]
+    suggested = planner._families_suggested_by_facts(facts)
+    assert suggested[0] == "rce"
+    assert "xss" in suggested
+
+
+def test_classify_family_retorna_id_canonico():
+    from app.services.test_families import CANONICAL_FAMILY_IDS, canonical_family_id
+    from app.services.vuln_family import FAMILY_LABELS, classify_family
+
+    # id legado → canônico (tls_ssl → tls_certificate)
+    assert classify_family(tool="testssl") == "tls_certificate"
+    assert classify_family(title="SSLv3 weak cipher detected") == "tls_certificate"
+    # famílias recém-canonizadas
+    assert classify_family(title="Server-Side Template Injection") == "ssti"
+    assert classify_family(title="exposed dashboard default config") == "misconfiguration"
+    # unificação: toda família que classify pode devolver resolve para canônica
+    for family in set(FAMILY_LABELS) - {"outros"}:
+        assert canonical_family_id(family) in CANONICAL_FAMILY_IDS, family
+    for family in ("ssti", "misconfiguration", "dos", "tls_certificate"):
+        assert family in CANONICAL_FAMILY_IDS
 
 
 def test_evaluate_family_probe_quantitativo():
