@@ -9,6 +9,9 @@ Regras (todas mecânicas, nenhuma decisão delegada ao LLM):
 - H3  mesma assinatura ``done``                  → só admite com delta de mecanismo
 - H4  mesma assinatura ``exhausted``             → 1 continue; ``blocked`` → ≤2 retries
 - Loop mesma assinatura ≥ MAX_SAME_SIGNATURE      → rejeita permanente (``loop_detected``)
+- Quota de família: 1 intent por família por rodada, exceto cadeia serial
+  (``depends_on_fact_ids``) — impede o planner pequeno de travar numa família
+  enquanto as demais goals morrem de fome (``family_quota_round``).
 - Dedup semântico (embedding 384-dim, cosine ≥ SEMANTIC_DUP_THRESHOLD sobre o
   resumo de intents recentes da mesma família) — degrada graciosamente para o
   dedup por assinatura quando o fastembed não está disponível.
@@ -231,6 +234,7 @@ def admit_intents(
     admitted: list[ScanIntent] = []
     rejected: list[dict[str, Any]] = []
     seen_in_batch: set[str] = set()
+    families_in_batch: set[str] = set()
 
     for raw in intents:
         if max_admit is not None and len(admitted) >= int(max_admit):
@@ -243,6 +247,13 @@ def admit_intents(
             continue
 
         family_id = str(raw.get("family_id") or "").strip().lower() or None
+
+        # Quota de família por rodada: no máximo 1 intent por família, EXCETO
+        # cadeia serial (depends_on_fact_ids) reagindo a sinal fresco. Sem isso
+        # o LLM pequeno trava numa família e as demais morrem de fome.
+        if family_id and family_id in families_in_batch and not list(raw.get("depends_on_fact_ids") or []):
+            rejected.append({"summary": str(raw.get("summary") or "")[:200], "reason": "family_quota_round"})
+            continue
         surface = normalize_surface(raw.get("surface") or {})
         action_tool = str(action.get("tool")) if action else None
         signature = intent_signature(family_id, surface, tool=action_tool)
@@ -302,10 +313,13 @@ def admit_intents(
                 continue
             retry_count = total_retries + 1
 
-        if _semantic_duplicate(db, scan_job_id, family_id, summary) and not (continue_count or retry_count):
-            # Dedup semântico barra TRABALHO NOVO duplicado — retry de blocked
-            # e continue de exhausted são caminhos legítimos já limitados por
-            # quota própria; não devem morrer aqui.
+        if _semantic_duplicate(db, scan_job_id, family_id, summary) and not (
+            continue_count or retry_count or list(raw.get("depends_on_fact_ids") or [])
+        ):
+            # Dedup semântico barra TRABALHO NOVO duplicado — retry de blocked,
+            # continue de exhausted e cadeia serial reagindo a fact fresco são
+            # caminhos legítimos já limitados por quota própria; não devem
+            # morrer aqui.
             rejected.append({"summary": summary[:200], "reason": "semantic_duplicate"})
             continue
 
@@ -337,5 +351,7 @@ def admit_intents(
         db.add(intent)
         db.flush()
         admitted.append(intent)
+        if family_id:
+            families_in_batch.add(family_id)
 
     return admitted, rejected

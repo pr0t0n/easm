@@ -112,6 +112,12 @@ Regras duras:
    ferramenta mais pesada/especifica — antes de abrir frente nova. Use
    depends_on_fact_ids para encadear a cadeia serial.
 3. PISO DURO: todo GOAL aberto sem intent ativo precisa de pelo menos um intent.
+   PRIORIDADE: cada goal de familia mostra "tools_ja_usadas" — goals com a
+   lista VAZIA (nunca testados) vem PRIMEIRO. So propose um 2o/3o mecanismo
+   para uma familia quando nao houver goal faminto ou quando um FACT fresco
+   pedir escalada naquele fio (regra 2). No maximo 1 intent por familia por
+   rodada — a admissao rejeita o excedente ("family_quota_round"), exceto
+   cadeia serial com depends_on_fact_ids.
 4. ACAO OBRIGATORIA: action.tool DEVE ser um nome EXATO de
    "ferramentas_disponiveis" e action.target DEVE ser uma URL concreta de
    "superficie_conhecida" (ou a raiz do alvo). NUNCA invente tool ou URL.

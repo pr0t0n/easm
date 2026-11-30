@@ -236,6 +236,26 @@ def test_admission_quota_de_rodada():
     assert rejected[0]["reason"] == "round_quota"
 
 
+def test_admission_quota_uma_familia_por_rodada():
+    db = FakeDb()
+    admitted, rejected = _admit(db, [
+        {"summary": "sqli 1", "family_id": "sqli", "surface": {"url": "http://t/1"}},
+        {"summary": "sqli 2", "family_id": "sqli", "surface": {"url": "http://t/2"}},
+    ])
+    assert len(admitted) == 1
+    assert rejected[0]["reason"] == "family_quota_round"
+
+
+def test_admission_cadeia_serial_fura_quota_de_familia():
+    db = FakeDb()
+    admitted, rejected = _admit(db, [
+        {"summary": "sqli 1", "family_id": "sqli", "surface": {"url": "http://t/1"}},
+        {"summary": "sqli 2", "family_id": "sqli", "surface": {"url": "http://t/2"}, "depends_on_fact_ids": [7]},
+    ])
+    assert len(admitted) == 2
+    assert rejected == []
+
+
 def test_admission_acao_rejeita_tool_desconhecida():
     db = FakeDb()
     admitted, rejected = _admit(db, [{
@@ -353,6 +373,22 @@ def test_evaluate_family_probe_quantitativo():
     db = FakeDb({ScanFact: [_fact(family_id="sqli", confidence="observed")]})
     measured, met = goals.evaluate_goal_acceptance(db, goal)
     assert met and measured >= 1
+
+
+def test_goals_summary_expoe_tools_ja_usadas_e_intents_ativos():
+    goal = _goal(vuln_class="sqli")
+    done = _intent(
+        id=2, state="done", family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "sqlmap", "target": "http://t/a", "args": []}},
+    )
+    running = _intent(
+        id=3, state="running", family_id="sqli",
+        intent_metadata={"action": {"tool": "nuclei-sqli", "target": "http://t/a", "args": []}},
+    )
+    db = FakeDb({ScanGoal: [goal], ScanIntent: [done, running]})
+    out = goals.goals_summary(db, 1)
+    assert out[0]["tools_ja_usadas"] == ["nuclei-sqli", "sqlmap"]
+    assert out[0]["intents_ativos"] == 1
 
 
 def test_prove_goal_so_fecha_com_metrica_atingida(monkeypatch):
@@ -506,6 +542,75 @@ def test_execute_intent_sem_acao_fecha_como_skipped():
     out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
     assert out["terminal"] == "done"
     assert "no_action" in (intent.output_conclusion or "")
+
+
+# ── signals (cheiro + controles) ─────────────────────────────────────────────
+
+def test_signals_extrai_erro_sql_e_sugere_familia():
+    from app.services.exploration import signals
+
+    out = signals.extract_signals("You have an error in your SQL syntax near ''", family_id="xss")
+    assert out
+    assert out[0]["signal"] == "sql_error"
+    assert out[0]["suggested_family"] == "sqli"  # sinal pode ser de OUTRA família que a do intent
+
+
+def test_signals_detecta_controles_de_seguranca():
+    from app.services.exploration import signals
+
+    controls = signals.detect_security_controls("Request blocked by Cloudflare — Web Application Firewall")
+    assert controls and controls[0]["control"] == "waf"
+    assert signals.detect_security_controls("200 OK all good") == []
+
+
+def test_execute_intent_sem_prova_grava_fact_de_sinal(monkeypatch):
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": "x",
+            "stdout": "Warning: mysql_fetch_array() expects parameter 1 to be resource",
+            "duration_seconds": 1.0,
+        },
+    )
+    intent = _intent(
+        state="running", family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/a?id=1", "args": []}},
+    )
+    db = FakeDb()
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "done"
+    facts_created = [o for o in db.added if isinstance(o, ScanFact)]
+    assert any("sinal sql_error" in str(f.summary or "") for f in facts_created)
+    assert any(f.family_id == "sqli" and not f.negative for f in facts_created)
+
+
+def test_execute_intent_prova_confirmada_emite_cadeia_de_profundidade(monkeypatch):
+    import app.services.findings_extractor as fx
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": "dalfox",
+            "stdout": f"[POC][G][GET] {target}<svg/onload=alert(1)>",
+            "duration_seconds": 2.0,
+        },
+    )
+    monkeypatch.setattr(fx, "persist_finding_dicts", lambda db, job, raw, **kwargs: len(raw))
+    intent = _intent(
+        state="running", family_id="xss",
+        intent_metadata={"type": "kali_action", "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": []}},
+    )
+    db = FakeDb()
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "done"
+    chained = [o for o in db.added if isinstance(o, ScanIntent)]
+    assert len(chained) == 1
+    assert chained[0].intent_metadata["action"]["tool"] == "browser-xss"
+    assert chained[0].family_id == "xss"
+    assert chained[0].owner == "exploration-depth"
 
 
 def test_zombie_sweep_marca_exhausted():

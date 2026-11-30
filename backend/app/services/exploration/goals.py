@@ -387,11 +387,31 @@ def open_goals(db, scan_job_id: int) -> list[ScanGoal]:
 
 
 def goals_summary(db, scan_job_id: int) -> list[dict[str, Any]]:
-    """Resumo para o situational do planner (com medida atual)."""
+    """Resumo para o situational do planner (com medida atual).
+
+    Goals de família trazem ``tools_ja_usadas`` e contagem de intents — é o
+    que deixa o planner VER quais famílias estão famintas (0 mecanismos)
+    versus as que já foram cavadas, em vez de re-propor a mesma família em
+    loop (observado ao vivo: LLM preso em auth_bypass com 6 goals abertos).
+    """
+    scan_id = int(scan_job_id)
+    intents = db.query(ScanIntent).filter(ScanIntent.scan_job_id == scan_id).all()
+    tools_by_family: dict[str, set[str]] = {}
+    active_by_family: dict[str, int] = {}
+    for row in intents:
+        family = str(row.family_id or "")
+        if not family:
+            continue
+        action = dict(row.intent_metadata or {}).get("action")
+        tool = str(dict(action or {}).get("tool") or "").strip()
+        if tool and row.state in {"done", "exhausted", "running"}:
+            tools_by_family.setdefault(family, set()).add(tool)
+        if row.state in {"open", "running"}:
+            active_by_family[family] = active_by_family.get(family, 0) + 1
     out: list[dict[str, Any]] = []
-    for goal in db.query(ScanGoal).filter(ScanGoal.scan_job_id == int(scan_job_id)).order_by(ScanGoal.id.asc()).all():
+    for goal in db.query(ScanGoal).filter(ScanGoal.scan_job_id == scan_id).order_by(ScanGoal.id.asc()).all():
         measured, met = evaluate_goal_acceptance(db, goal)
-        out.append({
+        item: dict[str, Any] = {
             "id": goal.id,
             "text": goal.text[:200],
             "vuln_class": goal.vuln_class,
@@ -401,5 +421,10 @@ def goals_summary(db, scan_job_id: int) -> list[dict[str, Any]]:
             "measured": measured,
             "met": met,
             "stale_rounds": int(goal.stale_rounds or 0),
-        })
+        }
+        family = str(goal.vuln_class or "")
+        if family:
+            item["tools_ja_usadas"] = sorted(tools_by_family.get(family) or set())
+            item["intents_ativos"] = int(active_by_family.get(family) or 0)
+        out.append(item)
     return out

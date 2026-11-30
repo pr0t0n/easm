@@ -23,10 +23,26 @@ from typing import Any
 
 from app.models.models import ScanIntent, ScanJob, ScanPlannerEvent
 from app.services.exploration.facts import record_fact
+from app.services.exploration.signals import detect_security_controls, extract_signals
 
 logger = logging.getLogger(__name__)
 
 MAX_INTENTS_PER_SWEEP = 3
+
+# Cadeia de profundidade pós-prova: quando a prova é confirmada, o próximo elo
+# é emitido mecanicamente (depende do fact da prova) — é o "onde acha sangue,
+# cava" que não pode depender só do LLM pequeno. Ex.: sqlmap confirmou injeção
+# → sqlmap-schema-enum mapeia as tabelas (prova de exfiltração).
+DEPTH_CHAIN: dict[str, str] = {
+    "nuclei-sqli": "sqlmap",
+    "sqlmap": "sqlmap-schema-enum",
+    "nuclei-xss": "dalfox",
+    "dalfox": "browser-xss",
+    "nuclei-jwt": "jwt_tool",
+    "nuclei-ssrf": "interactsh-client",
+    "nuclei-xxe": "interactsh-client",
+    "nuclei-ssti": "interactsh-client",
+}
 
 
 def claim_next_intent(db, scan_job_id: int, *, owner: str = "exploration-executor") -> ScanIntent | None:
@@ -142,6 +158,64 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
     fact_ids.append(int(fact.id))
     intent.fact_ids = fact_ids
 
+    # Sinais (o cheiro): só quando NÃO houve prova — prova já vira finding;
+    # sinal sem prova é o que manda o planner escalar a ferramenta no fio.
+    if not _has_proof(result):
+        for signal in list(result.get("signals") or [])[:4]:
+            sig_fact = record_fact(
+                db,
+                int(job.id),
+                summary=f"[{signal.get('suggested_family') or family_id or 'geral'}] sinal {signal.get('signal')}: {str(signal.get('excerpt') or '')[:200]}",
+                detail=str(signal.get("excerpt") or "")[:500],
+                confidence="observed",
+                negative=False,
+                intent_id=int(intent.id),
+                family_id=str(signal.get("suggested_family") or family_id or "") or None,
+                emit_event=False,
+            )
+            intent.fact_ids = list(intent.fact_ids or []) + [int(sig_fact.id)]
+
+    # Controles de segurança observados (WAF/bloqueio/rate limit): medida
+    # legítima de "até onde vai o controle" — sempre registrados.
+    for control in list(result.get("controls") or [])[:3]:
+        ctl_fact = record_fact(
+            db,
+            int(job.id),
+            summary=f"[controle] {control.get('control')}: {str(control.get('excerpt') or '')[:200]}",
+            detail=str(control.get("excerpt") or "")[:500],
+            confidence="observed",
+            negative=False,
+            intent_id=int(intent.id),
+            family_id=family_id or None,
+            emit_event=False,
+        )
+        intent.fact_ids = list(intent.fact_ids or []) + [int(ctl_fact.id)]
+
+    # Cadeia de profundidade pós-prova: prova confirmada destrava o próximo
+    # elo (ex.: sqlmap → schema-enum) como cadeia serial sobre o fact da prova.
+    chain = result.get("chain") if isinstance(result.get("chain"), dict) else None
+    if chain and terminal == "done" and _has_proof(result):
+        from app.services.exploration.admission import admit_intents
+
+        admit_intents(
+            db,
+            int(job.id),
+            [{
+                "summary": (
+                    f"escalar profundidade: {chain['tool']} em {str(chain['target'])[:120]} "
+                    f"(prova confirmada por {chain.get('confirmed_by')})"
+                ),
+                "family_id": family_id or None,
+                "goal_id": getattr(intent, "goal_id", None),
+                "surface": dict(intent.surface or {}),
+                "action": {"tool": chain["tool"], "target": chain["target"], "args": []},
+                "mechanism": chain["tool"],
+                "depends_on_fact_ids": [int(fact.id)],
+            }],
+            owner="exploration-depth",
+            planner_round=getattr(intent, "planner_round", None),
+        )
+
     db.add(ScanPlannerEvent(
         scan_job_id=int(job.id),
         kind="intent_done",
@@ -226,6 +300,15 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         findings_persisted = _persist_action_findings(
             db, job, intent, tool, target, command, proofs, execution_context,
         )
+        _bind_proof_artifacts(db, job, intent, tool, target, command, proofs, stdout, execution_context)
+
+    family_id = str(intent.family_id or "")
+    signals = extract_signals(stdout, family_id=family_id)
+    controls = detect_security_controls(stdout)
+    chain = None
+    next_tool = DEPTH_CHAIN.get(tool)
+    if proofs and next_tool:
+        chain = {"tool": next_tool, "target": target, "confirmed_by": tool}
 
     signal_lines = [line for line in stdout.splitlines() if line.strip()][:3]
     conclusion = (
@@ -240,7 +323,82 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         "proofs_found": proofs,
         "findings_persisted": findings_persisted,
         "duration_seconds": duration,
+        "signals": signals,
+        "controls": controls,
+        "chain": chain,
     }
+
+
+def _bind_proof_artifacts(
+    db,
+    job: ScanJob,
+    intent: ScanIntent,
+    tool: str,
+    target: str,
+    command: str,
+    proofs: list[dict[str, Any]],
+    stdout: str,
+    execution_context: str,
+) -> None:
+    """Vínculo sistemático evidência ↔ finding: cada proof parseado vira um
+    EvidenceArtifact em papel ``proof`` (payload + request/response de exploit)
+    ligado ao finding recém-persistido, com bind de papéis e verificação
+    mecânica — o invariante "finding confirmado com evidência proof" só fecha
+    com isso. Nunca derruba a execução: falha vira log, não blocked.
+    """
+    try:
+        from app.models.models import EvidenceArtifact, Finding
+        from app.services.exploration.evidence_roles import bind_evidence_to_finding, verify_finding_evidence
+
+        findings = (
+            db.query(Finding)
+            .filter(Finding.scan_job_id == int(job.id), Finding.tool == f"exploration:{tool}")
+            .order_by(Finding.id.desc())
+            .limit(max(len(proofs), 1) * 2)
+            .all()
+        )
+        if not findings:
+            return
+        lines = [line for line in str(stdout or "").splitlines() if line.strip()]
+        for finding in findings:
+            details = dict(finding.details or {})
+            anchor = str(details.get("evidence") or "")
+            proof = next(
+                (p for p in proofs if str(p.get("matched_at") or "")[:200] and str(p.get("matched_at"))[:200] in anchor),
+                proofs[0] if proofs else None,
+            )
+            if proof is None:
+                continue
+            matched = str(proof.get("matched_at") or "")[:400]
+            excerpt_idx = next((i for i, line in enumerate(lines) if matched[:80] and matched[:80] in line), -1)
+            response_excerpt = lines[excerpt_idx][:2000] if excerpt_idx >= 0 else matched[:2000]
+            artifact = EvidenceArtifact(
+                scan_job_id=int(job.id),
+                finding_id=int(finding.id),
+                skill_id=f"exploration.intent.{intent.id}",
+                tool_name=tool,
+                target=target[:2000],
+                execution_context=str(execution_context or "external"),
+                artifact_type="exploit_output",
+                validation_status="confirmed",
+                confidence_score=90,
+                exploit_request={"command": command, "target": target[:2000]},
+                exploit_response_ref=response_excerpt,
+                payload=str(proof.get("template") or "")[:400],
+                diff_summary=matched[:2000] or None,
+                reproduction_steps=[command] if command else [],
+                artifact_metadata={"intent_id": int(intent.id), "proof": {k: str(v)[:300] for k, v in proof.items()}},
+            )
+            db.add(artifact)
+            db.flush()
+            bind_summary = bind_evidence_to_finding(db, finding)
+            verification = verify_finding_evidence(db, finding)
+            details["evidence_binding"] = bind_summary
+            details["evidence_verification"] = verification
+            finding.details = details
+            db.flush()
+    except Exception:  # noqa: BLE001 — evidência rica nunca derruba o intent
+        logger.exception("exploration executor: bind de evidência falhou intent=%s", intent.id)
 
 
 def _persist_action_findings(
