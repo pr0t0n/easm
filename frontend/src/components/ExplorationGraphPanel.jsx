@@ -58,6 +58,7 @@ function GoalRow({ goal }) {
         aceitação: {acc.type || "—"}
         {acc.threshold != null ? ` · alvo ${acc.threshold}` : ""}
         {acc.min_observed_facts != null ? ` · min ${acc.min_observed_facts} facts observados` : ""}
+        {acc.min_mechanisms != null ? ` · prova confirmada OU ≥${acc.min_mechanisms} mecanismos + ≥${acc.min_facts} facts para refutar` : ""}
         {" · medido: "}{goal.measured}
         {goal.evidence_ref ? ` · prova: ${goal.evidence_ref}` : ""}
       </div>
@@ -72,11 +73,13 @@ function IntentRow({ intent }) {
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
         <Badge color={cfg.color}>{cfg.label}</Badge>
         {intent.family_id && <Badge color="var(--brand-500)">{intent.family_id}</Badge>}
+        {intent.action?.tool && <Badge color="var(--sev-medium-solid)">⚒ {intent.action.tool}</Badge>}
         <span style={{ fontSize: 10, color: "var(--ink)" }}>{intent.summary}</span>
       </div>
       <div className="sk-mono" style={{ fontSize: 8.5, color: "var(--ink-muted)", marginTop: 2 }}>
-        {(intent.surface?.method || "GET")} {(intent.surface?.url || "—")}
-        {intent.surface?.param ? ` · param=${intent.surface.param}` : ""}
+        {intent.action?.target
+          ? `alvo: ${intent.action.target}${intent.action.args?.length ? ` ${intent.action.args.join(" ")}` : ""}`
+          : `${intent.surface?.method || "GET"} ${intent.surface?.url || "—"}${intent.surface?.param ? ` · param=${intent.surface.param}` : ""}`}
         {` · owner=${intent.owner} · round=${intent.planner_round}`}
         {intent.continue_count ? ` · continue=${intent.continue_count}` : ""}
         {intent.retry_count ? ` · retry=${intent.retry_count}` : ""}

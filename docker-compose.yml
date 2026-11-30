@@ -20,7 +20,7 @@ x-vulnerability-catalog-env: &vulnerability_catalog_env
   # Modelo do planner: 3b no Ollama NATIVO do host (Metal/GPU) responde em ~7s —
   # o 1b alucinava family_id invalido e nao encadeava depth-first; no container
   # CPU-only o 3b levava 100-150s (inviavel), por isso o fallback era 1b.
-  EXPLORATION_PLANNER_MODEL: "${EXPLORATION_PLANNER_MODEL:-llama3.2:3b}"
+  EXPLORATION_PLANNER_MODEL: "${EXPLORATION_PLANNER_MODEL:-qwen2.5:7b-instruct}"
   # Ollama NATIVO do host (porta 11435): no Mac usa Metal/GPU e não disputa CPU
   # com os workers; o container scriptkiddo_ollama (CPU-only, 11434) fica como
   # fallback — para usá-lo, troque aqui para http://ollama:11434.

@@ -23,6 +23,8 @@ router = APIRouter(prefix="/api/exploration", tags=["exploration"])
 
 
 def _intent_dict(intent: ScanIntent) -> dict[str, Any]:
+    metadata = dict(intent.intent_metadata or {})
+    action = metadata.get("action") if isinstance(metadata.get("action"), dict) else None
     return {
         "id": intent.id,
         "summary": intent.summary,
@@ -38,6 +40,8 @@ def _intent_dict(intent: ScanIntent) -> dict[str, Any]:
         "planner_round": int(intent.planner_round or 0),
         "fact_ids": list(intent.fact_ids or []),
         "parent_ids": list(intent.parent_ids or []),
+        "type": str(metadata.get("type") or ""),
+        "action": action,
         "created_at": intent.created_at.isoformat() if intent.created_at else None,
     }
 

@@ -344,8 +344,51 @@ def sweep_zombie_intents(db, scan_job_id: int, *, max_age_minutes: int = 30) -> 
 
 # ── Recon dirigido pelo grafo (fluxo attacker) ───────────────────────────────
 
-RECON_MAX_ENDPOINTS = 30
+RECON_MAX_ENDPOINTS = 500
+RECON_TIME_BUDGET_SECONDS = 240
 RECON_TIMEOUT_SECONDS = 10
+
+_STATIC_PAGE_EXT = (".css", ".js", ".png", ".gif", ".ico", ".jpg", ".jpeg", ".svg", ".woff", ".woff2", ".map")
+
+
+def _parse_page(body: str, page_url: str, base_host: str, links: dict[str, str], form_fields: dict[str, list[str]]) -> None:
+    """Extrai links (GET) e forms (method real + campos) de uma página."""
+    import re
+    from urllib.parse import urljoin, urlparse
+
+    for raw in re.findall(r"(?:href|src|action)\s*=\s*[\"']([^\"'#]+)[\"']", body, flags=re.I):
+        url = urljoin(page_url, raw)
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"}:
+            continue
+        if (parsed.hostname or "") != base_host:
+            continue
+        url = url.split("#", 1)[0]
+        if url in links:
+            continue
+        links[url] = "GET"
+        if len(links) >= RECON_MAX_ENDPOINTS:
+            break
+    # Forms: method real (POST importa para o mapa de superfície) + campos
+    # (input name) viram parâmetros atacáveis do endpoint do action.
+    for form_tag in re.findall(r"<form\b[^>]*>", body, flags=re.I)[:RECON_MAX_ENDPOINTS]:
+        action_m = re.search(r"action\s*=\s*[\"']([^\"']*)[\"']", form_tag, flags=re.I)
+        method_m = re.search(r"method\s*=\s*[\"']([a-zA-Z]+)[\"']", form_tag, flags=re.I)
+        url = urljoin(page_url, (action_m.group(1) if action_m else "") or page_url).split("#", 1)[0]
+        if (urlparse(url).hostname or "") != base_host or len(links) >= RECON_MAX_ENDPOINTS:
+            continue
+        links[url] = str(method_m.group(1) if method_m else "GET").upper()
+        idx = body.find(form_tag)
+        segment = body[idx : idx + 5000] if idx >= 0 else ""
+        end = segment.lower().find("</form>")
+        if end >= 0:
+            segment = segment[:end]
+        inputs = re.findall(r"<input[^>]*name\s*=\s*[\"']([^\"']+)[\"']", segment, flags=re.I)
+        if inputs:
+            fields = form_fields.setdefault(url, [])
+            for name in inputs[:10]:
+                if name not in fields:
+                    fields.append(name)
 
 # Headers que viram evidência de fingerprint/config (valor truncado no fact).
 _RECON_EVIDENCE_HEADERS = (
@@ -364,15 +407,11 @@ def _normalized(url: str) -> str:
 
 
 def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
-    """Recon leve dirigido pelo grafo: probe da raiz + descoberta de links.
-
-    Persiste a superfície (OffensiveEndpoint/OffensiveParameter) que alimenta
-    a materialização de family goals e grava um fact com a evidência bruta
-    (status/headers) — o gatilho com conteúdo que acorda o planner.
-    Restrito ao host do alvo autorizado.
+    """Recon dirigido pelo grafo: raiz + crawl raso (1 nível) das páginas
+    internas, com extração de forms e campos — a superfície real que o
+    planner usa para mirar (login POST com username/password, buscas
+    parametrizadas, etc.). Restrito ao host do alvo autorizado.
     """
-    import re
-
     import requests
     from urllib.parse import urljoin, urlparse, parse_qsl
 
@@ -397,32 +436,44 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         for key in _RECON_EVIDENCE_HEADERS
         if response.headers.get(key)
     }
-    body = str(response.text or "")[:200000]
 
-    # Descoberta de links restringida ao host do alvo (mesmo host autorizado).
     links: dict[str, str] = {}
-    for raw in re.findall(r"(?:href|src|action)\s*=\s*[\"']([^\"'#]+)[\"']", body, flags=re.I):
-        url = urljoin(base_url, raw)
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"}:
-            continue
-        if (parsed.hostname or "") != base_host:
-            continue
-        url = url.split("#", 1)[0]
-        if url == base_url or url in links:
-            continue
-        links[url] = "GET"
+    form_fields: dict[str, list[str]] = {}
+    visited = {base_url}
+    _parse_page(str(response.text or "")[:200000], base_url, base_host, links, form_fields)
+    links.pop(base_url, None)
+
+    # Crawl BFS em TODAS as páginas internas descobertas (assets estáticos
+    # fora), limitado apenas pelo teto de endpoints e pelo budget de tempo —
+    # um mapa parcial da superfície cega o planner.
+    import time as _time
+
+    started_at = _time.monotonic()
+    pages_crawled = 0
+    queue = [url for url, method in links.items() if method == "GET"]
+    cursor = 0
+    while cursor < len(queue):
         if len(links) >= RECON_MAX_ENDPOINTS:
             break
-    # Forms dão method real (POST importa para o mapa de superfície) — o method
-    # do form sobrescreve o GET default que o regex de links inferiu do action.
-    for form_action, form_method in re.findall(
-        r"<form[^>]*action\s*=\s*[\"']([^\"']*)[\"'][^>]*method\s*=\s*[\"']([a-zA-Z]+)[\"']",
-        body, flags=re.I,
-    )[:RECON_MAX_ENDPOINTS]:
-        url = urljoin(base_url, form_action or base_url).split("#", 1)[0]
-        if (urlparse(url).hostname or "") == base_host and len(links) < RECON_MAX_ENDPOINTS:
-            links[url] = str(form_method or "GET").upper()
+        if _time.monotonic() - started_at >= RECON_TIME_BUDGET_SECONDS:
+            break
+        page = queue[cursor]
+        cursor += 1
+        if page in visited or urlparse(page).path.lower().endswith(_STATIC_PAGE_EXT):
+            continue
+        visited.add(page)
+        try:
+            sub = requests.get(page, timeout=RECON_TIMEOUT_SECONDS, allow_redirects=True)
+        except Exception:  # noqa: BLE001 — página individual falha sem derrubar o recon
+            continue
+        if "html" not in str(sub.headers.get("content-type") or "").lower():
+            continue
+        pages_crawled += 1
+        before = set(links)
+        _parse_page(str(sub.text or "")[:200000], page, base_host, links, form_fields)
+        for new_url, new_method in links.items():
+            if new_url not in before and new_method == "GET" and new_url not in visited:
+                queue.append(new_url)
 
     # Dedupe contra endpoints já persistidos (constraint scan+method+url+auth).
     existing = {
@@ -463,6 +514,16 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
                 source_tool="exploration-recon",
             ))
             params_created += 1
+        for field in form_fields.get(url, [])[:10]:
+            db.add(OffensiveParameter(
+                scan_job_id=int(job.id),
+                endpoint_id=int(endpoint.id),
+                name=str(field)[:160],
+                location="form",
+                sample_value="",
+                source_tool="exploration-recon",
+            ))
+            params_created += 1
 
     import json as _json
 
@@ -472,7 +533,8 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         summary=(
             f"recon: raiz {base_url} HTTP {status_code}; "
             f"{len(evidence_headers)} headers de fingerprint; "
-            f"{endpoints_created} endpoints/{params_created} parâmetros descobertos"
+            f"{endpoints_created} endpoints/{params_created} parâmetros descobertos "
+            f"({pages_crawled} páginas crawladas)"
         ),
         detail=_json.dumps({
             "url": base_url,
@@ -481,6 +543,7 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
             "headers": evidence_headers,
             "endpoints_discovered": endpoints_created,
             "params_discovered": params_created,
+            "pages_crawled": pages_crawled,
         })[:3900],
         evidence=_json.dumps({"http": {"status": status_code, "headers": evidence_headers}})[:3900],
         confidence="observed",
@@ -493,7 +556,7 @@ def run_recon_bootstrap(db, job: ScanJob, intent: ScanIntent) -> dict[str, Any]:
         "status": "ok",
         "conclusion": (
             f"raiz HTTP {status_code} ({content_type or 'sem content-type'}); "
-            f"endpoints={endpoints_created} params={params_created}; "
+            f"endpoints={endpoints_created} params={params_created} pages={pages_crawled}; "
             f"server={evidence_headers.get('server', 'n/a')}"
         ),
         "endpoints_discovered": endpoints_created,

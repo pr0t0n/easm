@@ -710,3 +710,27 @@ def test_is_exploration_mode_flag():
     assert loop.is_exploration_mode(_exploration_job()) is True
     assert loop.is_exploration_mode(_exploration_job(state_data={})) is False
     assert loop.is_exploration_mode(_exploration_job(state_data={"scan_engine": "langgraph"})) is False
+
+
+def test_family_depth_fecha_com_prova_confirmada():
+    goal = _goal(acceptance={"type": "family_depth", "scope": {"family": "sqli"}, "min_mechanisms": 3, "min_facts": 3})
+    finding = SimpleNamespace(verification_status="confirmed", details={"vuln_family": "sqli"})
+    db = FakeDb({Finding: [finding]})
+    measured, met = goals.evaluate_goal_acceptance(db, goal)
+    assert met and measured == 100.0
+
+
+def test_family_depth_refuta_so_com_mecanismos_distintos():
+    goal = _goal(acceptance={"type": "family_depth", "scope": {"family": "sqli"}, "min_mechanisms": 3, "min_facts": 3})
+    intents = [
+        _intent(state="done", family_id="sqli", mechanism_key=f"m{i}") for i in range(3)
+    ]
+    facts3 = [_fact(family_id="sqli", confidence="observed") for _ in range(3)]
+    db = FakeDb({ScanIntent: intents, ScanFact: facts3, Finding: []})
+    measured, met = goals.evaluate_goal_acceptance(db, goal)
+    assert met and measured == 100.0
+
+    # raso: 1 mecanismo / 1 fact NÃO fecha (fim do "provar ou refutar" com 1 probe)
+    db_shallow = FakeDb({ScanIntent: intents[:1], ScanFact: facts3[:1], Finding: []})
+    measured, met = goals.evaluate_goal_acceptance(db_shallow, goal)
+    assert not met and measured < 100.0

@@ -37,6 +37,12 @@ logger = logging.getLogger(__name__)
 INVARIANT_COVERAGE_THRESHOLD = 80
 INVARIANT_EVIDENCE_THRESHOLD = 100
 
+# Refutação de família exige profundidade (pentester de verdade não declara
+# "não vulnerável" após 1 probe): ≥N mecanismos/ferramentas distintas
+# executadas sem sinal, com ≥M facts observados. Fechar antes disso = raso.
+FAMILY_REFUTE_MIN_MECHANISMS = 3
+FAMILY_REFUTE_MIN_FACTS = 3
+
 # Regra mecânica superfície → famílias (não é instrução de teste — só ligação).
 _AUTH_HINTS = ("login", "signin", "sign-in", "auth", "session", "token", "oauth", "jwt", "password", "register", "signup")
 _API_HINTS = ("/api", "/rest", "/graphql", "/v1/", "/v2/")
@@ -191,17 +197,25 @@ def materialize_family_goals(db, job) -> list[ScanGoal]:
         win_conditions = _family_win_conditions_with_db(db, family_id)
         urls = info.get("urls") or []
         if urls:
-            text = f"Provar ou refutar {family_id} na superfície observada ({len(urls)} alvos amostra)"
+            text = (
+                f"Encontrar e provar {family_id} com evidência de exploração real "
+                f"({len(urls)} alvos amostra); refutar só após ≥{FAMILY_REFUTE_MIN_MECHANISMS} "
+                "mecanismos distintos sem sinal"
+            )
         else:
-            text = f"Provar ou refutar {family_id} a partir dos findings observados"
+            text = (
+                f"Encontrar e provar {family_id} a partir dos findings observados; "
+                f"refutar só após ≥{FAMILY_REFUTE_MIN_MECHANISMS} mecanismos distintos sem sinal"
+            )
         goal = ScanGoal(
             scan_job_id=int(job.id),
             text=text,
             vuln_class=family_id,
             acceptance={
-                "type": "family_probe",
+                "type": "family_depth",
                 "scope": {"family": family_id},
-                "min_observed_facts": 1,
+                "min_mechanisms": FAMILY_REFUTE_MIN_MECHANISMS,
+                "min_facts": FAMILY_REFUTE_MIN_FACTS,
             },
             status="open",
             source="family",
@@ -254,6 +268,43 @@ def evaluate_goal_acceptance(db, goal: ScanGoal) -> tuple[float, bool]:
         with_proof = int(summary.get("with_proof") or 0)
         measured = round(100.0 * with_proof / max(int(summary.get("total_findings") or 1), 1), 2)
         return measured, measured >= threshold
+
+    if acc_type == "family_depth":
+        # Missão pentester: fecha com PROVA (finding confirmado da família) ou
+        # refuta só com profundidade — ≥N mecanismos distintos executados sem
+        # sinal. Uma probe única (mesmo negativa) NÃO fecha o goal.
+        family = str((acceptance.get("scope") or {}).get("family") or goal.vuln_class or "")
+        confirmed = 0
+        for row in db.query(Finding).filter(
+            Finding.scan_job_id == int(goal.scan_job_id),
+            Finding.verification_status == "confirmed",
+        ).all():
+            if str(dict(row.details or {}).get("vuln_family") or "").lower() == family.lower():
+                confirmed += 1
+        if confirmed >= 1:
+            return 100.0, True
+        mechanisms = {
+            str(row.mechanism_key)
+            for row in db.query(ScanIntent).filter(
+                ScanIntent.scan_job_id == int(goal.scan_job_id),
+                ScanIntent.family_id == family,
+                ScanIntent.state.in_(["done", "exhausted"]),
+            ).all()
+            if row.mechanism_key
+        }
+        facts = (
+            db.query(ScanFact)
+            .filter(
+                ScanFact.scan_job_id == int(goal.scan_job_id),
+                ScanFact.family_id == family,
+                ScanFact.confidence == "observed",
+            )
+            .count()
+        )
+        min_mech = max(1, int(acceptance.get("min_mechanisms") or FAMILY_REFUTE_MIN_MECHANISMS))
+        min_facts = max(1, int(acceptance.get("min_facts") or FAMILY_REFUTE_MIN_FACTS))
+        measured = round(100.0 * min(len(mechanisms) / min_mech, facts / min_facts), 2)
+        return measured, len(mechanisms) >= min_mech and facts >= min_facts
 
     if acc_type == "family_probe":
         family = str((acceptance.get("scope") or {}).get("family") or goal.vuln_class or "")

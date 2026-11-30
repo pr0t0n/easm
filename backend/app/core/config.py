@@ -164,7 +164,7 @@ class Settings(BaseSettings):
     # False, o materializador determinístico de cobertura ainda roda no tick.
     exploration_planner_enabled: bool = False
     exploration_planner_max_intents_per_round: int = 4
-    exploration_planner_model: str = "llama3.2:3b"
+    exploration_planner_model: str = "qwen2.5:7b-instruct"
     # Budget de execução do exploration layer (ARTEX "exhausted"): um intent
     # nunca pode segurar o tick por mais que isto — sem o cap, 1 validator lento
     # (dalfox contra alvo externo lento) × N superfícies × max_wait padrão de
