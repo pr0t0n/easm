@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import client from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
+import ExplorationStatusCard from "../components/ExplorationStatusCard";
 import { remediationPriority, remediationSla } from "../lib/reportQuality";
 import "../styles/dashboard.css";
 
@@ -289,9 +290,19 @@ export default function RedTeamReportPage() {
           )}
         </section>
 
+        {/* Fluxo attacker — só aparece quando o scan tem grafo de exploração */}
+        {scan?.id && (
+          <section className="report-section no-print">
+            <div className="sk-eyebrow">Fluxo attacker · exploração dirigida por grafo</div>
+            <span className="report-sub">goals provados, sessão autenticada, evidência com proof e gaps do ciclo selecionado</span>
+            <div style={{ marginTop: 10 }}>
+              <ExplorationStatusCard scanId={scan.id} scanStatus={scan.status} framed={false} />
+            </div>
+          </section>
+        )}
+
         {/* Cabeçalho do documento */}
-        <header className="report-head">
-          <div>
+        <header className="report-head">          <div>
             <div className="sk-eyebrow" style={{ color: "var(--brand-700)" }}>Relatório de Exposição · confidencial</div>
             <h1>O que o time precisa atacar e validar primeiro</h1>
             <p className="report-meta sk-mono">

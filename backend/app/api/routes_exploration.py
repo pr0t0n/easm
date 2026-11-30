@@ -61,6 +61,18 @@ def _fact_dict(fact: ScanFact) -> dict[str, Any]:
     }
 
 
+_SENSITIVE_SESSION_KEYS = frozenset({"password", "auth_token", "set_cookie"})
+
+
+def _public_exploration_state(scan: Any) -> dict[str, Any]:
+    """Estado da exploração seguro para a UI: sessão sem material credencial."""
+    state = dict((scan.state_data or {}).get("exploration") or {})
+    session = state.get("session")
+    if isinstance(session, dict):
+        state["session"] = {k: v for k, v in session.items() if k not in _SENSITIVE_SESSION_KEYS}
+    return state
+
+
 @router.get("/scans/{scan_id}/graph")
 def exploration_graph(
     scan_id: int,
@@ -139,7 +151,7 @@ def exploration_graph(
         ],
         "evidence": scan_evidence_role_summary(db, scan.id),
         "planner_enabled": _planner_enabled(),
-        "exploration_state": dict((scan.state_data or {}).get("exploration") or {}),
+        "exploration_state": _public_exploration_state(scan),
     }
 
 

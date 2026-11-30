@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import client from "../api/client";
+import ExplorationStatusCard from "../components/ExplorationStatusCard";
 import { authStore } from "../store/auth";
 import "../styles/dashboard.css";
 
@@ -1003,6 +1004,12 @@ export default function DashboardPage() {
           <div className="scope-empty">
             Nenhum scan encontrado com esse domínio. Ele pode não ter análises executadas ainda.
           </div>
+        )}
+
+        {selectedScanId && (
+          <section className="cockpit-panel" style={{ padding: "14px 18px" }} aria-label="Fluxo attacker do scan selecionado">
+            <ExplorationStatusCard scanId={selectedScanId} scanStatus={selectedScan?.status} framed={false} />
+          </section>
         )}
 
         <section className="cockpit-hero">

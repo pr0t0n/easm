@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import client from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
+import ExplorationStatusCard from "../components/ExplorationStatusCard";
 
 /* ── Paleta TV wall (idêntica ao protótipo) ── */
 const TV = {
@@ -393,6 +394,13 @@ export default function OperationsCenterPage() {
                 )}
               </div>
             </TvPanel>
+
+            {/* Fluxo attacker do scan selecionado (Exploration Layer) */}
+            {selScan && (
+              <TvPanel title="Fluxo attacker" right={`scan #${selScan.id}`} span={1}>
+                <ExplorationStatusCard scanId={selScan.id} scanStatus={selScan.status} dark framed={false} />
+              </TvPanel>
+            )}
 
             {/* Esteira · 2 cols */}
             <TvPanel title="Esteira · da descoberta à prova" right={selScan ? escopoLabel : `${rodando.length} ativas · ${scopedSchedules.length} agendadas`} span={2}>

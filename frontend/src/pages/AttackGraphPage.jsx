@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import client from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
+import ExplorationGraphPanel from "../components/ExplorationGraphPanel";
+import ExplorationStatusCard from "../components/ExplorationStatusCard";
 import "../styles/app-pages.css";
 
 const NODE_LABELS = {
@@ -307,6 +309,12 @@ export default function AttackGraphPage() {
 
       {error && <div className="card-soft ag-error">{error}</div>}
 
+      {selectedScanId && (
+        <div style={{ marginBottom: 14 }}>
+          <ExplorationStatusCard scanId={selectedScanId} scanStatus={selectedScan?.status} />
+        </div>
+      )}
+
       <section className="grid-4 ag-stats">
         <StatCard label="Nós" value={graph?.node_count || 0} hint="capabilities e ativos" />
         <StatCard label="Arestas" value={graph?.edge_count || 0} hint="relações de exploração" />
@@ -357,6 +365,12 @@ export default function AttackGraphPage() {
           </div>
         </div>
       </section>
+
+      {/* Fluxo attacker: linha de ataque cronológica, goals, intents e facts
+          do grafo de exploração — o "como o planner chegou até aqui". */}
+      {selectedScanId && (
+        <ExplorationGraphPanel scanId={selectedScanId} scanStatus={selectedScan?.status} />
+      )}
     </div>
   );
 }

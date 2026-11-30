@@ -3,6 +3,8 @@ import client, { getWsBaseUrl } from "../api/client";
 import CompanyScopeSelect from "../components/CompanyScopeSelect";
 import CredentialCaptureModal from "../components/CredentialCaptureModal";
 import EndpointMap from "../components/EndpointMap";
+import ExplorationGraphPanel from "../components/ExplorationGraphPanel";
+import ExplorationStatusCard from "../components/ExplorationStatusCard";
 import LogTerminal from "../components/LogTerminal";
 import { completedWithGapsSummary } from "../lib/reportQuality";
 import { apiCredentialPlan, buildApiScanConfig } from "../lib/apiScan";
@@ -1355,6 +1357,9 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
   const [progress, setProgress] = useState(scan?.mission_progress ?? 0);
   const [identities, setIdentities] = useState([]);
   const [showCapture, setShowCapture] = useState(false);
+  const [scanEngine, setScanEngine] = useState(null);
+
+  useEffect(() => { setScanEngine(null); }, [scan?.id]);
 
   useEffect(() => {
     if (!autoOpenCapture) return;
@@ -1477,12 +1482,24 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
         {/* fases */}
         <div style={{ flex: 1, overflowY: "auto", padding: "14px 20px" }}>
           <FlowNarrativePanel scan={scan} />
-          <EndpointMap scanId={scan.id} />
+          <ExplorationStatusCard scanId={scan.id} scanStatus={scan.status} onEngine={setScanEngine} />
+          <div style={{ marginTop: 10 }}>
+            <EndpointMap scanId={scan.id} />
+          </div>
           <QualityPanel quality={quality} scan={scan} />
           <ApiScanPanel scan={scan} />
           <BusinessAccessControlPanel quality={quality} scan={scan} />
 
-          {rows.length === 0 ? (
+          {scanEngine === "exploration" ? (
+            /* fluxo attacker: o grafo dirige o scan — fases P01–P22 não existem aqui */
+            <div style={{ marginTop: 12 }}>
+              <div style={{ fontSize: 11, color: "var(--ink-muted)", marginBottom: 8 }}>
+                Este scan roda no <b>fluxo attacker</b>: em vez das fases fixas P01–P22, o planner do grafo
+                decide a próxima ação a partir do que acabou de descobrir (goals → intents → facts).
+              </div>
+              <ExplorationGraphPanel scanId={scan.id} scanStatus={scan.status} />
+            </div>
+          ) : rows.length === 0 ? (
             <div style={{ textAlign: "center", color: "var(--ink-muted)", fontSize: 12, padding: "32px 0" }}>Aguardando dados das fases…</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 0 }}>

@@ -240,6 +240,19 @@ export default function VulnerabilitiesPage() {
               {f.vuln_family_label && <span className="sk-badge sk-badge--neutral">{f.vuln_family_label}</span>}
               {f.finding_kind_label && <span className="sk-badge sk-badge--neutral">{f.finding_kind_label}</span>}
               {f.source_label && <span className="sk-badge sk-badge--neutral">{f.source_label}</span>}
+              {String(details.kind || "").startsWith("exploration_") && (
+                <span className="sk-badge sk-badge--info" title={details.discovery_method || "finding originado no grafo de exploração"}>⚒ fluxo attacker</span>
+              )}
+              {details.evidence_binding?.has_proof && (
+                <span className="sk-badge sk-badge--low" title={`${details.evidence_binding.artifacts || 0} artifact(s) · papel proof vinculado request↔response`}>
+                  proof request↔response
+                </span>
+              )}
+              {details.evidence_verification && !details.evidence_verification.verified && (
+                <span className="sk-badge sk-badge--medium" title={details.evidence_verification.reason || "marcador do payload não encontrado na resposta do exploit"}>
+                  evidência limitada
+                </span>
+              )}
             </div>
             <h1>{f.title}</h1>
             <p className="report-meta sk-mono">
@@ -258,6 +271,19 @@ export default function VulnerabilitiesPage() {
                 <div className="sk-eyebrow">Observado</div>
                 <p className="report-narrative">{f.observation_summary || "Sem resumo observado para este achado."}</p>
               </section>
+
+              {String(details.kind || "").startsWith("exploration_") && (
+                <section className="report-section">
+                  <div className="sk-eyebrow">Origem no grafo de exploração</div>
+                  <div className="vuln-experiment-grid">
+                    <div><b>Decisão</b><span>{details.discovery_method || "ação do planner do grafo"}</span></div>
+                    <div><b>Template</b><span className="sk-mono">{details.template || "—"}</span></div>
+                    <div><b>Artifacts com papel</b><span className="sk-mono">{details.evidence_binding?.artifacts ?? "—"}</span></div>
+                    <div><b>Verificação da evidência</b><span>{details.evidence_verification ? (details.evidence_verification.verified ? "marcador confirmado na resposta" : `não verificada (${details.evidence_verification.reason || "—"})`) : "—"}</span></div>
+                  </div>
+                  {details.command && <div className="vuln-code sk-mono" style={{ marginTop: 10 }}>{details.command}</div>}
+                </section>
+              )}
 
               {f.scan_job_id && (
                 <EndpointMap scanId={f.scan_job_id} focusFindingId={f.id} />

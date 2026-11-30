@@ -186,6 +186,9 @@ export default function ExplorationGraphPanel({ scanId, scanStatus }) {
   const byState = data?.intents_by_state || {};
   const evidence = data?.evidence || {};
   const explorationState = data?.exploration_state || {};
+  const session = explorationState.session || null;
+  const signalCount = facts.filter((f) => String(f.summary || "").toLowerCase().startsWith("sinal ")).length;
+  const controlCount = facts.filter((f) => String(f.summary || "").startsWith("[controle]")).length;
   const attackerMode = String(data?.scan_engine || "") === "exploration";
 
   if (!scanId) return null;
@@ -239,7 +242,23 @@ export default function ExplorationGraphPanel({ scanId, scanStatus }) {
             evidência: {evidence.with_proof}/{evidence.total_findings} com proof · {evidence.evidence_limited} limitada
           </span>
         )}
+        {(signalCount > 0 || controlCount > 0) && (
+          <span className="sk-mono" style={{ fontSize: 8.5, color: "var(--ink-muted)" }}>
+            sinais: {signalCount} · controles observados: {controlCount}
+          </span>
+        )}
       </div>
+      {session && (
+        <div style={{
+          fontSize: 10, marginBottom: 8, borderRadius: 6, padding: "5px 8px",
+          color: "var(--sev-low-solid)", border: "1px solid var(--sev-low-border)", background: "var(--sev-low-bg)",
+        }}>
+          Sessão autenticada ativa{session.email ? `: ${session.email}` : ""}
+          {session.login_endpoint ? ` · login via ${session.login_endpoint}` : ""}
+          {session.established_at ? ` · desde ${String(session.established_at).slice(0, 16).replace("T", " ")}` : ""}
+          {" — intents posteriores rodam com esse contexto (IDOR/BOLA/privesc)."}
+        </div>
+      )}
       {(data.exploration_state || {}).gap_report && (
         <div style={{
           fontSize: 10, color: "var(--sev-medium-solid)", marginBottom: 8,
