@@ -3399,6 +3399,21 @@ def run_offensive_operator_scan(
     phase_task_budget: int | None = None,
 ) -> dict[str, Any]:
     """Run deterministic Skill-based P01-P22 campaign and persist every phase."""
+    # Guard estrutural: scans com scan_engine="exploration" são dirigidos pelo
+    # grafo de exploração (planner → intents → facts) — o pipeline faseado
+    # NÃO pode semear work items nem continuations para eles. Continuations
+    # enfileiradas antes da virada de engine (ou de um tick legado) morrem
+    # aqui em vez de contaminar o scan.
+    if str((job.state_data or {}).get("scan_engine") or "") == "exploration":
+        db.add(ScanLog(
+            scan_job_id=job.id,
+            source="offensive-operator",
+            level="INFO",
+            message="scan_engine=exploration — pipeline faseado ignorado; o grafo de exploração dirige este scan",
+        ))
+        db.commit()
+        return {"skipped": True, "reason": "scan_engine_exploration"}
+
     targets = _parse_targets_from_query(str(job.target_query or ""))
     if not targets:
         targets = [""]

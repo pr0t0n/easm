@@ -248,3 +248,63 @@ def test_dedicated_engine_routes_sqli(monkeypatch):
     result = runner.run_guided_family_or_dedicated(None, SimpleNamespace(id=1), "sqli")
     assert result["engine"] == "kali_sqlmap"
     assert called["hit"] is True
+
+
+def test_runner_budget_exhaustion_stops_dispatch_and_marks_exhausted(monkeypatch):
+    import app.services.kali_executor as kx
+    import app.services.skill_book_service as sbs
+
+    playbook = _build_family_playbook("xss", _new_book_data("xss"))
+    monkeypatch.setattr(sbs, "get_skill_book", lambda db, family_id: _book(playbook))
+    _patch_endpoints(monkeypatch, [
+        _FakeEndpoint("http://t/search?q=1"),
+        _FakeEndpoint("http://t/comments?id=4"),
+    ])
+
+    dispatched = []
+
+    def fake_kali(tool, target, **kwargs):
+        dispatched.append(kwargs.get("max_wait"))
+        return {"status": "executed", "command": "probe", "stdout": "clean"}
+
+    monkeypatch.setattr(kx, "execute_via_kali", fake_kali)
+
+    # budget=0: esgota imediatamente — o check acontece antes de cada dispatch.
+    result = runner.run_family_guided_test(
+        None, SimpleNamespace(id=1, target_query="http://t"), "xss",
+        max_wait=240, budget_seconds=0,
+    )
+    assert result["exhausted"] is True
+    assert result["reason"] == "intent_budget_exhausted"
+    assert dispatched == []  # nenhum validator foi despachado após estourar
+
+
+def test_runner_passes_max_wait_to_kali_dispatch(monkeypatch):
+    import app.services.kali_executor as kx
+    import app.services.skill_book_service as sbs
+
+    playbook = _build_family_playbook("xss", _new_book_data("xss"))
+    monkeypatch.setattr(sbs, "get_skill_book", lambda db, family_id: _book(playbook))
+    _patch_endpoints(monkeypatch, [_FakeEndpoint("http://t/search?q=1")])
+
+    waits = []
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: waits.append(kwargs.get("max_wait")) or {"status": "executed", "command": "probe", "stdout": "clean"},
+    )
+    runner.run_family_guided_test(
+        None, SimpleNamespace(id=1, target_query="http://t"), "xss", max_wait=240,
+    )
+    assert waits and all(w == 240 for w in waits)
+
+
+def test_classify_result_maps_budget_exhaustion_to_exhausted():
+    from app.services.exploration.executor import classify_result
+
+    terminal, reason = classify_result({
+        "exhausted": True,
+        "reason": "intent_budget_exhausted",
+        "validators_run": [{"status": "executed"}],
+    })
+    assert terminal == "exhausted"
+    assert reason == "intent_budget_exhausted"

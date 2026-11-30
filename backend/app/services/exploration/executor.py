@@ -86,17 +86,26 @@ def _summarize_conclusion(result: dict[str, Any]) -> str:
 
 
 def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: str = "external") -> dict[str, Any]:
-    """Despacha um intent claimed e grava o terminal rico + facts + evento."""
-    from app.services.family_test_runner import run_guided_family_or_dedicated
+    """Despacha um intent claimed e grava o terminal rico + facts + evento.
 
+    Fluxo ARTEX-LLM: intents executáveis carregam ``metadata.action``
+    ({tool, target, args}) decidida pelo planner — a execução é DIRETA no
+    Kali (execute_via_kali). Não existe mais despacho por playbook de
+    validators: o conhecimento dos livros H1 entra como contexto do planner
+    (RAG), não como contrato de execução.
+    """
     family_id = str(intent.family_id or "").strip()
+    metadata = dict(intent.intent_metadata or {})
+    action = metadata.get("action") if isinstance(metadata.get("action"), dict) else None
     result: dict[str, Any]
     try:
-        intent_type = str(dict(intent.intent_metadata or {}).get("type") or "")
+        intent_type = str(metadata.get("type") or "")
         if intent_type == "recon_bootstrap":
             result = run_recon_bootstrap(db, job, intent)
+        elif action and action.get("tool") and action.get("target"):
+            result = run_kali_action(db, job, intent, action, execution_context=execution_context)
         elif family_id:
-            result = run_guided_family_or_dedicated(db, job, family_id, execution_context=execution_context)
+            result = {"skipped": True, "reason": "no_action"}
         else:
             result = {"skipped": True, "reason": "no_family_id"}
     except Exception as exc:  # noqa: BLE001 — falha do runner vira blocked, nunca derruba o loop
@@ -158,6 +167,137 @@ def _has_proof(result: dict[str, Any]) -> bool:
         return True
     findings = result.get("findings_persisted") or result.get("findings")
     return bool(isinstance(findings, int) and findings > 0)
+
+
+# ── Execução direta no Kali (fluxo ARTEX-LLM) ────────────────────────────────
+
+def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any], *, execution_context: str = "external") -> dict[str, Any]:
+    """Executa a ação decidida pelo planner diretamente no Kali runner.
+
+    Uma ação = UMA ferramenta contra UM alvo concreto. Prova só é promovida a
+    finding quando o parser mecânico da ferramenta extrai sinal do stdout
+    (mesmos parsers da family_test_runner). Timeout de budget vira
+    ``exhausted`` (progresso cortado, recuperável — não fracasso).
+    """
+    from app.core.config import settings
+    from app.services.family_test_runner import PARSERS, parser_name_for_tool
+    from app.services.kali_executor import execute_via_kali
+
+    tool = str(action.get("tool") or "")
+    target = str(action.get("target") or "")
+    args = [str(a) for a in (action.get("args") or [])]
+
+    kres = execute_via_kali(
+        tool,
+        target,
+        scan_id=int(job.id),
+        max_wait=int(getattr(settings, "exploration_kali_max_wait_seconds", 240)),
+        extra_args=args,
+        skill_context={
+            "skill_id": f"exploration.intent.{intent.id}",
+            "family_id": str(intent.family_id or ""),
+        },
+    )
+
+    dispatch_error = str(kres.get("dispatch_error") or "")
+    if "client_timeout" in dispatch_error:
+        return {
+            "exhausted": True,
+            "reason": "kali_client_timeout",
+            "conclusion": f"{tool} em {target}: budget de espera estourado — progresso parcial preservado",
+            "command": str(kres.get("command") or "")[:400],
+        }
+    if dispatch_error:
+        return {"error": dispatch_error[:255]}
+
+    status = str(kres.get("status") or "unknown")
+    stdout = str(kres.get("stdout") or "")
+    command = str(kres.get("command") or "")[:400]
+    duration = kres.get("duration_seconds")
+
+    proofs: list[dict[str, Any]] = []
+    if status == "executed":
+        parser = PARSERS.get(parser_name_for_tool(tool))
+        if parser is not None:
+            proofs = parser(stdout)
+
+    findings_persisted = 0
+    if proofs:
+        findings_persisted = _persist_action_findings(
+            db, job, intent, tool, target, command, proofs, execution_context,
+        )
+
+    signal_lines = [line for line in stdout.splitlines() if line.strip()][:3]
+    conclusion = (
+        f"{tool} em {target}: {status}"
+        + (f" em {int(duration)}s" if isinstance(duration, (int, float)) else "")
+        + (f" | {' / '.join(line.strip()[:120] for line in signal_lines)}" if signal_lines else "")
+    )
+    return {
+        "status": status,
+        "conclusion": conclusion[:1500],
+        "command": command,
+        "proofs_found": proofs,
+        "findings_persisted": findings_persisted,
+        "duration_seconds": duration,
+    }
+
+
+def _persist_action_findings(
+    db,
+    job: ScanJob,
+    intent: ScanIntent,
+    tool: str,
+    target: str,
+    command: str,
+    proofs: list[dict[str, Any]],
+    execution_context: str,
+) -> int:
+    """Promove proofs parseados a findings com proveniência do grafo."""
+    family_id = str(intent.family_id or "outros")
+    raw: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for proof in proofs:
+        key = (str(proof.get("template")), str(proof.get("matched_at"))[:200])
+        if key in seen:
+            continue
+        seen.add(key)
+        severity = str(proof.get("severity") or "medium").lower()
+        raw.append({
+            "title": f"{family_id} (exploration_confirmed): {target[:100]}",
+            "severity": severity,
+            "risk_score": 8 if severity in {"high", "critical"} else 5,
+            "details": {
+                "tool": tool,
+                "asset": target,
+                "matched_at": target,
+                "kind": f"exploration_{family_id}_confirmed",
+                "evidence": f"[{tool}] {proof.get('template')}: {str(proof.get('matched_at'))[:240]}",
+                "template": str(proof.get("template") or ""),
+                "command": command,
+                "verification_status": "confirmed",
+                "vuln_family": family_id,
+                "execution_context": str(execution_context or "external"),
+                "discovery_method": (
+                    "ação decidida pelo planner LLM do grafo de exploração "
+                    f"(intent #{intent.id}), executada diretamente no Kali"
+                ),
+            },
+        })
+    if not raw:
+        return 0
+    try:
+        from app.services.findings_extractor import persist_finding_dicts
+
+        return int(persist_finding_dicts(
+            db, job, raw,
+            default_tool=f"exploration:{tool}",
+            default_target=str(getattr(job, "target_query", "") or ""),
+            source_item=None,
+        ) or 0)
+    except Exception:  # noqa: BLE001
+        logger.exception("exploration executor: persist findings falhou intent=%s", intent.id)
+        return 0
 
 
 def run_open_intents(db, job: ScanJob, *, limit: int = MAX_INTENTS_PER_SWEEP, execution_context: str = "external") -> list[dict[str, Any]]:

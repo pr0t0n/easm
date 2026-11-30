@@ -236,6 +236,53 @@ def test_admission_quota_de_rodada():
     assert rejected[0]["reason"] == "round_quota"
 
 
+def test_admission_acao_rejeita_tool_desconhecida():
+    db = FakeDb()
+    admitted, rejected = _admit(db, [{
+        "summary": "cavar sqli",
+        "family_id": "sqli",
+        "surface": {"url": "http://t/a?x=1"},
+        "action": {"tool": "ferramenta-que-nao-existe", "target": "http://t/a?x=1", "args": []},
+    }])
+    assert admitted == []
+    assert rejected[0]["reason"] == "unknown_tool"
+
+
+def test_admission_acao_rejeita_alvo_fora_de_escopo():
+    from app.models.models import ScanJob
+
+    job = SimpleNamespace(id=1, target_query="http://t")
+    db = FakeDb({ScanJob: [job]})
+    admitted, rejected = _admit(db, [{
+        "summary": "atacar terceiro",
+        "family_id": "sqli",
+        "surface": {"url": "http://evil.example/x"},
+        "action": {"tool": "dalfox", "target": "http://evil.example/x", "args": []},
+    }])
+    assert admitted == []
+    assert rejected[0]["reason"] == "target_out_of_scope"
+
+
+def test_admission_acao_valida_grava_action_e_tool_na_assinatura():
+    from app.models.models import ScanJob
+
+    job = SimpleNamespace(id=1, target_query="http://t")
+    db = FakeDb({ScanJob: [job]})
+    base = {"summary": "xss na busca", "family_id": "xss", "surface": {"url": "http://t/a?x=1"}}
+    admitted1, rejected1 = _admit(db, [
+        {**base, "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": ["-b", "xss"]}},
+    ])
+    assert not rejected1 and len(admitted1) == 1
+    meta = dict(admitted1[0].intent_metadata or {})
+    assert meta["type"] == "kali_action"
+    assert meta["action"]["tool"] == "dalfox"
+    assert meta["action"]["args"] == ["-b", "xss"]
+    # mesma superfície com OUTRA tool gera assinatura DIFERENTE (depth-first
+    # por mecanismo — o FakeDb ignora filtros, então a prova é na assinatura)
+    sig_nuclei = admission.intent_signature("xss", base["surface"], tool="nuclei-xss")
+    assert admitted1[0].signature != sig_nuclei
+
+
 # ── goals ─────────────────────────────────────────────────────────────────────
 
 def test_families_for_surface_regra_mecanica():
@@ -403,13 +450,23 @@ def test_claim_next_intent_cas():
 
 
 def test_execute_intent_grava_terminal_facts_e_evento(monkeypatch):
+    import app.services.findings_extractor as fx
+    import app.services.kali_executor as kx
+
     monkeypatch.setattr(
-        "app.services.family_test_runner.run_guided_family_or_dedicated",
-        lambda db, job, family_id, *, execution_context="external": {
-            "status": "executed", "findings_created": 1, "proofs_found": [{"template": "t"}],
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": f"{tool} {target}",
+            "stdout": f"[POC][G][GET] {target}<svg/onload=alert(1)>",
+            "duration_seconds": 3.2,
         },
     )
-    intent = _intent(state="running")
+    monkeypatch.setattr(fx, "persist_finding_dicts", lambda db, job, raw, **kwargs: len(raw))
+    intent = _intent(
+        state="running",
+        family_id="xss",
+        intent_metadata={"type": "kali_action", "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": []}},
+    )
     db = FakeDb()
     job = SimpleNamespace(id=1)
     out = executor.execute_intent(db, job, intent)
@@ -420,6 +477,33 @@ def test_execute_intent_grava_terminal_facts_e_evento(monkeypatch):
     events = [o for o in db.added if isinstance(o, ScanPlannerEvent)]
     assert any(e.kind == "intent_done" for e in events)
     assert intent.fact_ids
+
+
+def test_execute_intent_kali_timeout_vira_exhausted(monkeypatch):
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {"status": "error", "dispatch_error": "client_timeout after 240s"},
+    )
+    intent = _intent(
+        state="running",
+        intent_metadata={"type": "kali_action", "action": {"tool": "dalfox", "target": "http://t/a?x=1", "args": []}},
+    )
+    db = FakeDb()
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "exhausted"
+    assert intent.state == "exhausted"
+
+
+def test_execute_intent_sem_acao_fecha_como_skipped():
+    # Fluxo antigo (validators de livro) não existe mais: intent de família sem
+    # ação concreta não executa nada e fecha limpo, sem travar o grafo.
+    intent = _intent(state="running", family_id="user_enum")
+    db = FakeDb()
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "done"
+    assert "no_action" in (intent.output_conclusion or "")
 
 
 def test_zombie_sweep_marca_exhausted():

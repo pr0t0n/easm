@@ -236,9 +236,18 @@ def run_family_guided_test(
     family_id: str,
     *,
     execution_context: str = "external",
+    max_wait: int = _DEFAULT_MAX_WAIT,
+    budget_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Executa os validators Kali do livro da família sobre as superfícies
-    resolvidas e promove finding apenas com prova parseada."""
+    resolvidas e promove finding apenas com prova parseada.
+
+    ``budget_seconds`` (exploration layer): teto de tempo do intent. Ao
+    estourar, para de despachar novos validators e retorna ``exhausted=True``
+    — progresso parcial legítimo, não fracasso (ARTEX: "continue de onde
+    parou")."""
+    import time
+
     from app.services.skill_book_service import get_skill_book
 
     family_id = str(family_id or "")
@@ -284,6 +293,8 @@ def run_family_guided_test(
 
     from app.services.kali_executor import execute_via_kali
 
+    budget_exhausted = False
+    started_at = time.monotonic()
     proofs_found: list[dict[str, Any]] = []
     for validator in validators:
         tool = str(validator.get("tool") or "")
@@ -294,13 +305,16 @@ def run_family_guided_test(
             # para cobertura/telemetria, mas NUNCA promove finding sozinho.
             parser = lambda _stdout: []  # noqa: E731
         for surface in surfaces[:max_targets]:
+            if budget_seconds is not None and time.monotonic() - started_at >= int(budget_seconds):
+                budget_exhausted = True
+                break
             target = str(surface["url"])
             try:
                 kres = execute_via_kali(
                     tool,
                     target,
                     scan_id=getattr(job, "id", None),
-                    max_wait=_DEFAULT_MAX_WAIT,
+                    max_wait=int(max_wait),
                     skill_context={
                         "skill_id": f"skill.family.{family_id}",
                         "guided_by_skill_book": guided,
@@ -330,6 +344,15 @@ def run_family_guided_test(
                         }
                     )
             result["validators_run"].append(run_record)
+        if budget_exhausted:
+            break
+
+    if budget_exhausted:
+        # ARTEX "exhausted": progresso parcial cortado pelo budget do intent —
+        # o classify do executor mapeia para o terminal rico `exhausted` e a
+        # admissão permite 1 continue, em vez de marcar fracasso/blocked.
+        result["exhausted"] = True
+        result["reason"] = "intent_budget_exhausted"
 
     if proofs_found:
         result["findings_created"] = _persist_guided_findings(
@@ -446,9 +469,12 @@ def run_guided_family_or_dedicated(
     family_id: str,
     *,
     execution_context: str = "external",
+    max_wait: int = _DEFAULT_MAX_WAIT,
+    budget_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Ponto de entrada do dispatcher: engine dedicada quando existe; genérica
-    guiada pelo livro caso contrário."""
+    guiada pelo livro caso contrário. ``max_wait``/``budget_seconds`` aplicam
+    apenas ao caminho genérico (engines dedicadas têm budgets próprios)."""
     family_id = str(family_id or "")
     dotted = DEDICATED_ENGINES.get(family_id)
     if dotted:
@@ -457,4 +483,9 @@ def run_guided_family_or_dedicated(
 
         engine = getattr(importlib.import_module(module_name), func_name)
         return engine(db, job, execution_context=execution_context)
-    return run_family_guided_test(db, job, family_id, execution_context=execution_context)
+    return run_family_guided_test(
+        db, job, family_id,
+        execution_context=execution_context,
+        max_wait=max_wait,
+        budget_seconds=budget_seconds,
+    )

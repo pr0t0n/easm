@@ -164,7 +164,13 @@ class Settings(BaseSettings):
     # False, o materializador determinístico de cobertura ainda roda no tick.
     exploration_planner_enabled: bool = False
     exploration_planner_max_intents_per_round: int = 4
-    exploration_planner_model: str = "llama3.2:1b"
+    exploration_planner_model: str = "llama3.2:3b"
+    # Budget de execução do exploration layer (ARTEX "exhausted"): um intent
+    # nunca pode segurar o tick por mais que isto — sem o cap, 1 validator lento
+    # (dalfox contra alvo externo lento) × N superfícies × max_wait padrão de
+    # 1200s travava o tick por dezenas de minutos e bloqueava o planner loop.
+    exploration_kali_max_wait_seconds: int = 240
+    exploration_intent_budget_seconds: int = 600
     # Capacidade por classe de recurso — alinhadas com KALI_MAX_PARALLEL=100.
     # cap_light=60: httpx/whatweb/subfinder — leves, I/O-bound, escalam bem.
     # cap_medium=40: nuclei/ffuf/dalfox — CPU+net moderado.

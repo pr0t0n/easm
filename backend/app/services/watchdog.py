@@ -519,6 +519,10 @@ def run_watchdog(db) -> dict:
         # pipeline, which a BAS shadow ScanJob must never enter -- a long
         # single-technique host fanout easily goes quiet on scan_logs/
         # updated_at for minutes without being stuck at all.
+        # scan_engine='exploration': o grafo é o motor — seu sinal de vida são
+        # intents/facts/planner events, não scan_log/chain lock. O loop de
+        # exploração já tem stall detector/zombie sweep/gap report próprios;
+        # re-disparar o pipeline aqui sabotaria o fluxo attacker (scan #5).
         stuck = db.execute(text(
             """
             SELECT j.id,
@@ -529,6 +533,7 @@ def run_watchdog(db) -> dict:
             FROM scan_jobs j
             WHERE j.status IN ('queued','running','retrying')
               AND COALESCE(j.mode, '') <> 'bas'
+              AND COALESCE(j.state_data ->> 'scan_engine', '') <> 'exploration'
             """
         )).fetchall()
         # Close this read's transaction before the loop's network calls
@@ -583,8 +588,12 @@ def run_watchdog(db) -> dict:
         # pipeline's chain lock is gone" -- a BAS shadow ScanJob never holds
         # one to begin with, so every BAS run would always look like a dead
         # chain and get redriven into a real pentest it never started.
+        # scan_engine='exploration': o grafo nunca segura chain lock — o loop
+        # de exploração é o motor. Sem o filtro, o scan #5 foi re-disparado
+        # para o pipeline faseado que ele deliberadamente não usa.
         running_ids = [int(r[0]) for r in db.execute(text(
-            "SELECT id FROM scan_jobs WHERE status='running' AND COALESCE(mode, '') <> 'bas' ORDER BY id"
+            "SELECT id FROM scan_jobs WHERE status='running' AND COALESCE(mode, '') <> 'bas'"
+            " AND COALESCE(state_data ->> 'scan_engine', '') <> 'exploration' ORDER BY id"
         )).fetchall()]
         # Close this read's transaction before _chain_lock_alive (Redis) and
         # active_scan_task_ids (celery inspect) run — see section 2 note.

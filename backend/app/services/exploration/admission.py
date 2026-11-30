@@ -52,12 +52,19 @@ def normalize_surface(surface: dict | None) -> dict[str, Any]:
     return out
 
 
-def intent_signature(family_id: str | None, surface: dict | None) -> str:
-    """Assinatura estável: normalize(family_id, surface, method, param)."""
+def intent_signature(family_id: str | None, surface: dict | None, *, tool: str | None = None) -> str:
+    """Assinatura estável: normalize(family_id, surface, method, param[, tool]).
+
+    Intents de ação direta (kali_action) incluem a tool na assinatura — a mesma
+    superfície com ferramentas diferentes NÃO é duplicata (são mecanismos
+    diferentes cavando o mesmo fio, exatamente o depth-first desejado).
+    """
     canonical = {
         "family": str(family_id or "").strip().lower(),
         "surface": normalize_surface(surface),
     }
+    if tool:
+        canonical["tool"] = str(tool).strip().lower()
     blob = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()
 
@@ -127,6 +134,83 @@ def _canonical_family_ids() -> set[str]:
         return set()
 
 
+def _allowed_target_hosts(db, scan_job_id: int) -> set[str]:
+    """Hosts autorizados para ações diretas, derivados do target_query do scan.
+
+    Rede de UX da admissão — a guarda REAL é o kali_runner, que fail-closed
+    rejeita job fora do authorized_scope. Fail-open quando o job não é
+    resolvível (testes/unit sem banco).
+    """
+    try:
+        from urllib.parse import urlparse
+
+        from app.models.models import ScanJob
+
+        job = db.query(ScanJob).filter(ScanJob.id == int(scan_job_id)).first()
+        if job is None:
+            return set()
+        hosts: set[str] = set()
+        for token in str(job.target_query or "").replace(",", " ").split():
+            token = token.strip()
+            if not token:
+                continue
+            parsed = urlparse(token if "://" in token else f"http://{token}")
+            host = (parsed.hostname or "").lower()
+            if host:
+                hosts.add(host)
+                # domínio raiz cobre subdomínios descobertos no recon
+                parts = host.split(".")
+                if len(parts) > 2:
+                    hosts.add(".".join(parts[-2:]))
+        return hosts
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _target_in_scope(db, scan_job_id: int, target: str) -> bool:
+    from urllib.parse import urlparse
+
+    host = (urlparse(str(target or "")).hostname or "").lower()
+    if not host:
+        return False
+    allowed = _allowed_target_hosts(db, scan_job_id)
+    if not allowed:
+        return True  # fail-open: o runner fail-closed decide de verdade
+    if host in allowed:
+        return True
+    return any(host.endswith(f".{root}") for root in allowed)
+
+
+def validate_action(db, scan_job_id: int, raw: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    """Valida/normaliza a ação concreta do intent (fluxo ARTEX-LLM).
+
+    O planner decide O QUE rodar; a admissão só garante a mecânica:
+    tool existe no catálogo Kali, alvo está no escopo autorizado, args são
+    strings curtas (o guardrail destrutivo roda depois, no execute_via_kali).
+    Retorna (action_normalizada, None) ou (None, razão_da_rejeição).
+    Intent SEM ação (recon/legado) passa com (None, None).
+    """
+    action = raw.get("action")
+    if not isinstance(action, dict) or not action:
+        return None, None
+    tool = str(action.get("tool") or "").strip().lower()
+    target = str(action.get("target") or "").strip()
+    if not tool or not target:
+        return None, "action_incomplete"
+    try:
+        from app.services.kali_executor import profile_for_tool
+
+        if not profile_for_tool(tool):
+            return None, "unknown_tool"
+    except Exception:  # noqa: BLE001 — catálogo indisponível: fail-open
+        pass
+    if not _target_in_scope(db, scan_job_id, target):
+        return None, "target_out_of_scope"
+    raw_args = action.get("args")
+    args = [str(a)[:120] for a in (raw_args if isinstance(raw_args, list) else [])][:8]
+    return {"tool": tool, "target": target[:2000], "args": args}, None
+
+
 def admit_intents(
     db,
     scan_job_id: int,
@@ -146,10 +230,17 @@ def admit_intents(
             rejected.append({"summary": str(raw.get("summary") or "")[:200], "reason": "round_quota"})
             continue
 
+        action, action_error = validate_action(db, scan_job_id, raw)
+        if action_error:
+            rejected.append({"summary": str(raw.get("summary") or "")[:200], "reason": action_error})
+            continue
+
         family_id = str(raw.get("family_id") or "").strip().lower() or None
         surface = normalize_surface(raw.get("surface") or {})
-        signature = intent_signature(family_id, surface)
-        mech_key = mechanism_key(family_id, surface, raw.get("mechanism"))
+        action_tool = str(action.get("tool")) if action else None
+        signature = intent_signature(family_id, surface, tool=action_tool)
+        mechanism = str(raw.get("mechanism") or "") or (action_tool or "")
+        mech_key = mechanism_key(family_id, surface, mechanism)
         summary = str(raw.get("summary") or "").strip()[:2000]
         if not summary:
             rejected.append({"summary": "", "reason": "empty_summary"})
@@ -228,6 +319,11 @@ def admit_intents(
         metadata = raw.get("metadata")
         if isinstance(metadata, dict):
             intent.intent_metadata = dict(metadata)
+        if action:
+            merged = dict(intent.intent_metadata or {})
+            merged["type"] = "kali_action"
+            merged["action"] = action
+            intent.intent_metadata = merged
         db.add(intent)
         db.flush()
         admitted.append(intent)

@@ -17,8 +17,10 @@ x-vulnerability-catalog-env: &vulnerability_catalog_env
   # Exploration Layer: planner LLM event-driven (ARTEX-style). Default off —
   # modo determinístico (goals/provas/rechecks/piso de cobertura) roda sem LLM.
   EXPLORATION_PLANNER_ENABLED: "${EXPLORATION_PLANNER_ENABLED:-false}"
-  # Modelo leve para CPU (host 8GB): 1b responde em ~30-50s quente vs 100-150s do 3b.
-  EXPLORATION_PLANNER_MODEL: "${EXPLORATION_PLANNER_MODEL:-llama3.2:1b}"
+  # Modelo do planner: 3b no Ollama NATIVO do host (Metal/GPU) responde em ~7s —
+  # o 1b alucinava family_id invalido e nao encadeava depth-first; no container
+  # CPU-only o 3b levava 100-150s (inviavel), por isso o fallback era 1b.
+  EXPLORATION_PLANNER_MODEL: "${EXPLORATION_PLANNER_MODEL:-llama3.2:3b}"
   # Ollama NATIVO do host (porta 11435): no Mac usa Metal/GPU e não disputa CPU
   # com os workers; o container scriptkiddo_ollama (CPU-only, 11434) fica como
   # fallback — para usá-lo, troque aqui para http://ollama:11434.

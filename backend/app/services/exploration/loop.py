@@ -1,12 +1,19 @@
 """loop.py — loop do planner (tick minuto a minuto via Celery beat).
 
 Não é polling burro: o tick agrupa os gatilhos com conteúdo (debounce),
-roda UMA rodada do planner por scan ativo, garante o piso duro via
-coverage materializer, varre intents zumbis e drena a fronteira de execução.
+roda UMA rodada do planner por scan ativo, varre intents zumbis e drena a
+fronteira de execução.
+
+Fluxo ARTEX-LLM: não existe mais materializador determinístico de cobertura
+— os GOALS continuam mecânicos (o que provar/refutar), mas TODO intent
+executável nasce do planner LLM com ação concreta (tool Kali + alvo), com o
+RAG dos livros H1 como conhecimento no situational. Sem LLM o grafo não
+fabrica trabalho: registra stall/gap honesto em vez de emitir cobertura
+mecânica.
 
 Stall detector mecânico: se não entra fact novo há ``STALL_ROUND_LIMIT``
-rodadas, força pivot (emite cobertura para goals parados) e, persistindo,
-grava um gap report honesto no state_data — nunca finge progresso.
+rodadas, marca pivot e, persistindo, grava um gap report honesto no
+state_data — nunca finge progresso.
 """
 
 from __future__ import annotations
@@ -17,7 +24,6 @@ from typing import Any
 
 from app.models.models import ScanJob
 from app.services.exploration.admission import admit_intents
-from app.services.exploration.coverage_materializer import materialize_coverage_intents
 from app.services.exploration.executor import run_open_intents, sweep_zombie_intents
 from app.services.exploration.facts import last_fact_at
 from app.services.exploration.goals import open_goals
@@ -180,7 +186,7 @@ def _detect_stall(db, job: ScanJob, *, had_new_fact: bool) -> dict[str, Any]:
 
 
 def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
-    """Um tick completo para um scan: triggers → planner → piso → execução."""
+    """Um tick completo para um scan: triggers → planner → execução."""
     facts_before = last_fact_at(db, int(job.id))
 
     bootstrap: list = []
@@ -192,7 +198,6 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     if triggers:
         mark_triggers_processed(db, triggers)
 
-    coverage = materialize_coverage_intents(db, job, planner_round=int(round_result.get("round") or 0))
     swept = sweep_zombie_intents(db, int(job.id))
     outcomes = run_open_intents(db, job, limit=EXECUTION_DRAIN_LIMIT)
 
@@ -208,7 +213,6 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         "scan_id": int(job.id),
         "planner_round": round_result.get("round"),
         "triggers_processed": len(triggers),
-        "coverage_intents": len(coverage),
         "intents_executed": len(outcomes),
         "zombies_swept": len(swept),
         "bootstrap_emitted": len(bootstrap),
