@@ -10,25 +10,6 @@ import { completedWithGapsSummary } from "../lib/reportQuality";
 import { apiCredentialPlan, buildApiScanConfig } from "../lib/apiScan";
 import { buildScannerAuthConfig } from "../lib/scannerAuth";
 
-// ─── Fases (prototype style) ────────────────────────────────────────────────
-const FASES_IDS  = [
-  "P01","P02","P03","P04","P05","P06","P07","P08","P09","P10","P11",
-  "P12","P13","P14","P15","P16","P17","P18","P19","P20","P21","P22",
-];
-const FASE_NOMES = {
-  P01: "Enumeração de subdomínios",   P02: "Descoberta de portas/serviços",
-  P03: "Descoberta de endpoints",      P04: "Descoberta de parâmetros",
-  P05: "Expansão de superfície",       P06: "HTTP e WAF",
-  P07: "Tecnologias",                  P08: "JavaScript e endpoints",
-  P09: "Templates de vulnerabilidade", P10: "Testes de injeção",
-  P11: "Testes SSRF",                  P12: "Testes XSS",
-  P13: "Acesso e lógica de negócio",   P14: "Limites de autenticação",
-  P15: "Arquivos e exposição web",     P16: "APIs e parâmetros",
-  P17: "Validação de exploits",        P18: "Credenciais e segredos",
-  P19: "Pós-exploração segura",        P20: "Correlação de caminhos",
-  P21: "Revisão de evidências",        P22: "Relatório da campanha",
-};
-
 const LEVEL_MAP = {
   recon: "Superficial", asm: "Superficial",
   standard: "Normal", full: "Normal",
@@ -41,8 +22,8 @@ const STOPPABLE_STATUS = [...ACTIVE_STATUS, "paused"];
 const TERMINAL_STATUS  = new Set(["completed", "completed_with_gaps", "failed", "cancelled", "stopped"]);
 
 const SCAN_PERFIL = {
-  Superficial: { c: "var(--sev-info-text)", bg: "var(--sev-info-bg)", bd: "var(--sev-info-border)", d: "ASM — P01-P08 + P18/P21/P22, profundidade baixa" },
-  Normal:    { c: "var(--sev-high-text)",  bg: "var(--sev-high-bg)",  bd: "var(--sev-high-border)",  d: "P01-P22 completo, profundidade alta — PADRÃO da plataforma (decisão 2026-11-04)" },
+  Superficial: { c: "var(--sev-info-text)", bg: "var(--sev-info-bg)", bd: "var(--sev-info-border)", d: "ASM — fluxo attacker com profundidade baixa" },
+  Normal:    { c: "var(--sev-high-text)",  bg: "var(--sev-high-bg)",  bd: "var(--sev-high-border)",  d: "Fluxo attacker completo dirigido pelo grafo — PADRÃO da plataforma (decisão 2026-11-04)" },
 };
 const SCAN_COMPLETO_ATIVIDADES = [
   "Inventário de ativos",
@@ -63,13 +44,6 @@ const CRIT_CSS = {
   Alta:    { c: "var(--sev-high-text)",     bg: "var(--sev-high-bg)",     bd: "var(--sev-high-border)" },
   Média:   { c: "var(--sev-medium-text)",   bg: "var(--sev-medium-bg)",   bd: "var(--sev-medium-border)" },
   Baixa:   { c: "var(--sev-low-text)",      bg: "var(--sev-low-bg)",      bd: "var(--sev-low-border)" },
-};
-const FASE_CSS = {
-  done:    "var(--sev-low-solid)",
-  running: "var(--brand-500)",
-  partial: "var(--sev-medium-solid)",
-  blocked: "var(--sev-critical-solid)",
-  pending: "var(--canvas-muted)",
 };
 const STATUS_CSS = {
   completed_with_gaps: { c: "var(--sev-medium-text)", dot: "var(--sev-medium-solid)", t: "Concluído com gaps" },
@@ -106,11 +80,6 @@ function targetSummary(value, maxItems = 5) {
   if (tokens.length <= maxItems) return tokens.join("; ") || "—";
   return `${tokens.slice(0, maxItems).join("; ")}; … (+${tokens.length - maxItems})`;
 }
-function extractPhase(step) {
-  if (!step) return null;
-  const m = String(step).match(/P(\d+)/i);
-  return m ? `P${m[1].padStart(2,"0")}` : null;
-}
 function blockedReasonLabel(scan) {
   const reason = scan.compliance_status;
   if (reason === "authorization_required") return "Bloqueado · autorização obrigatória";
@@ -143,19 +112,6 @@ function executionPlanLabel(scan) {
     return "G1 interno → G0 externo";
   }
   return "G0 externo";
-}
-function getFaseStates(scan) {
-  const cur = extractPhase(scan.current_step);
-  const curIdx = FASES_IDS.indexOf(cur);
-  return FASES_IDS.map((f, i) => {
-    if (["completed", "completed_with_gaps"].includes(scan.status)) return "done";
-    if (scan.status === "blocked" && f === cur) return "blocked";
-    if (scan.status === "blocked" && i > curIdx) return "pending";
-    if (i < curIdx) return "done";
-    if (f === cur && !TERMINAL_STATUS.has(scan.status) && scan.status !== "paused") return "running";
-    if (f === cur && scan.status === "paused") return "partial";
-    return "pending";
-  });
 }
 function apiScanSummary(scan) {
   const api = scan?.state_data?.api_scan_observability || scan?.api_scan_observability || {};
@@ -222,16 +178,6 @@ function StatusDot({ status }) {
         boxShadow: status === "running" ? `0 0 0 3px ${s.dot}33` : "none",
       }} />{s.t}
     </span>
-  );
-}
-function MiniPipeline({ faseStates }) {
-  return (
-    <div style={{ display: "flex", gap: 3 }}>
-      {faseStates.map((st, i) => (
-        <div key={i} title={`${FASES_IDS[i]} · ${FASE_NOMES[FASES_IDS[i]]} · ${st}`}
-          style={{ flex: 1, height: 6, borderRadius: 99, background: FASE_CSS[st], opacity: st === "pending" ? 0.45 : 1 }} />
-      ))}
-    </div>
   );
 }
 function ApiScanBadge({ scan }) {
@@ -340,10 +286,8 @@ function BusinessAccessControlPanel({ quality, scan }) {
 // ─── Card de missão ativa ─────────────────────────────────────────────────────
 function ActiveScanCard({ scan, onStop, onPause, onResume, onContinue, onDelete, onReport, onFinalize, onClick }) {
   const pct        = scan.mission_progress ?? scan.progress ?? 0;
-  const faseStates = getFaseStates(scan);
   const perfil     = getPerfil(scan);
-  const curIdx     = faseStates.lastIndexOf("running") >= 0 ? faseStates.lastIndexOf("running") : faseStates.filter(s => s==="done").length;
-  const faseLabel  = FASES_IDS[curIdx] ? `${FASES_IDS[curIdx]} · ${FASE_NOMES[FASES_IDS[curIdx]]}` : "—";
+  const stepLabel  = scan.current_step || "—";
   const isBlocked  = scan.status === "blocked";
   const isWaitingAuth = scan.status === "waiting_for_auth";
   const isStuck    = isBlocked || isWaitingAuth;
@@ -377,11 +321,8 @@ function ActiveScanCard({ scan, onStop, onPause, onResume, onContinue, onDelete,
         <StatusDot status={scan.status} />
       </div>
 
-      {/* pipeline de fases */}
-      <MiniPipeline faseStates={faseStates} />
-
-      {/* fase atual + % + ETA */}
-      <div style={{ marginTop: 8, marginBottom: 12 }}>
+      {/* etapa atual + % + ETA */}
+      <div style={{ marginBottom: 12 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 5 }}>
           <span style={{ fontSize: 12, fontWeight: 600 }}>
             {isBlocked
@@ -389,8 +330,8 @@ function ActiveScanCard({ scan, onStop, onPause, onResume, onContinue, onDelete,
               : gapSummary.visible
                 ? <span style={{ color: "var(--sev-medium-text)" }}>{gapSummary.detail}</span>
               : isPaused
-                ? <span style={{ color: "var(--sev-medium-text)" }}>{faseLabel} — pausado</span>
-                : <span>{faseLabel}</span>
+                ? <span style={{ color: "var(--sev-medium-text)" }}>{stepLabel} — pausado</span>
+                : <span>{stepLabel}</span>
             }
           </span>
           <div style={{ display: "flex", gap: 12, alignItems: "baseline" }}>
@@ -1199,167 +1140,12 @@ function QualityPanel({ quality, scan }) {
   );
 }
 
-// ─── Linha de raciocínio do teste (modelo fase + cheiro) ─────────────────────
-function FlowNarrativePanel({ scan }) {
-  const [data, setData] = useState(null);
-
-  useEffect(() => {
-    if (!scan?.id) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const { data } = await client.get(`/api/scans/${scan.id}/flow-narrative`, { _skipToast: true });
-        if (!cancelled) setData(data || null);
-      } catch { /* silencioso */ }
-    };
-    load();
-    const isLive = ["queued", "running", "retrying", "waiting_for_auth"].includes(scan.status);
-    const t = isLive ? setInterval(load, 8000) : null;
-    return () => { cancelled = true; if (t) clearInterval(t); };
-  }, [scan?.id, scan?.status]);
-
-  const phases = Array.isArray(data?.phases) ? data.phases : [];
-  const events = Array.isArray(data?.events) ? data.events : [];
-  const links = Array.isArray(data?.links) ? data.links : [];
-  const evolution = data?.evolution || {};
-  if (!phases.length && !events.length) return null;
-
-  const STATUS_COLOR = {
-    executed: "var(--sev-low-solid)",
-    partial: "var(--sev-medium-solid)",
-    running: "var(--brand-500)",
-    failed: "var(--sev-critical-solid)",
-    skipped: "var(--canvas-muted)",
-    pending: "var(--canvas-muted)",
-  };
-  const KIND_META = {
-    opportunity: { label: "cheiro", color: "var(--sev-info-solid)" },
-    evidence_requeue: { label: "requeue", color: "var(--brand-500)" },
-    broken_glass: { label: "broken glass", color: "var(--sev-critical-solid)" },
-    supervisor: { label: "supervisor", color: "var(--sev-high-solid)" },
-    redrain: { label: "redrenagem", color: "var(--sev-low-solid)" },
-    finding: { label: "achado", color: "var(--sev-medium-solid)" },
-  };
-  const LINK_LABEL = {
-    dependency_gate: "alimentou",
-    quality_gap_redrain: "redrenagem",
-    opportunity: "cheiro",
-  };
-  const fmtTime = (iso) => {
-    if (!iso) return "—";
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? "—" : d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-  };
-  const fmtDay = (iso) => {
-    if (!iso) return "";
-    const d = new Date(iso);
-    return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
-  };
-
-  // Janela global do scan para o Gantt
-  const starts = phases.map((p) => new Date(p.first_at).getTime()).filter((t) => !Number.isNaN(t));
-  const ends = phases.map((p) => new Date(p.last_at).getTime()).filter((t) => !Number.isNaN(t));
-  const t0 = starts.length ? Math.min(...starts) : 0;
-  const t1 = ends.length ? Math.max(...ends) : 0;
-  const span = Math.max(1, t1 - t0);
-  const pos = (iso) => {
-    const t = new Date(iso).getTime();
-    if (Number.isNaN(t) || !t0) return 0;
-    return Math.max(0, Math.min(100, ((t - t0) / span) * 100));
-  };
-
-  return (
-    <div style={{ border: "1px solid var(--line)", borderRadius: 8, padding: "12px 13px", marginBottom: 14, background: "var(--surface)" }}>
-      <div style={{ fontSize: 12.5, fontWeight: 800, color: "var(--ink)", marginBottom: 3 }}>Linha de raciocínio do teste</div>
-      <div style={{ fontSize: 10.5, color: "var(--ink-muted)", marginBottom: 10, lineHeight: 1.4 }}>
-        Fases em paralelo convergindo evidência, cheiros disparando follow-ups, fila reabrindo com o que o teste aprendeu.
-      </div>
-
-      {/* Gantt de fases */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 3, marginBottom: links.length || events.length ? 10 : 0 }}>
-        {phases.map((p) => {
-          const color = STATUS_COLOR[p.status] || "var(--canvas-muted)";
-          const left = pos(p.first_at);
-          const right = p.last_at ? pos(p.last_at) : left;
-          const width = Math.max(2, right - left);
-          return (
-            <div key={`flow-${p.phase_id}`} title={`${p.phase_id} ${p.name || ""} · ${p.items} itens (${p.completed} ok/${p.failed} falhas/${p.skipped} pulados)${p.top_tools?.length ? ` · ${p.top_tools.join(", ")}` : ""}${p.waiting_on?.length ? ` · aguardou ${p.waiting_on.map((w) => `${w.phase_id}×${w.items}`).join(", ")}` : ""}`}
-              style={{ display: "grid", gridTemplateColumns: "34px 1fr 58px", gap: 6, alignItems: "center" }}>
-              <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: "var(--ink)", background: "var(--surface-soft)", border: "1px solid var(--line)", borderRadius: 4, padding: "1px 3px", textAlign: "center" }}>{p.phase_id}</span>
-              <div style={{ position: "relative", height: 9, borderRadius: 99, background: "var(--canvas-muted)", overflow: "hidden" }}>
-                <div style={{ position: "absolute", left: `${left}%`, width: `${width}%`, top: 0, bottom: 0, background: color, borderRadius: 99 }} />
-              </div>
-              <span className="sk-mono" style={{ fontSize: 9.5, color: "var(--ink-soft)", textAlign: "right" }}>{fmtTime(p.first_at)}–{fmtTime(p.last_at)}</span>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Integrações entre fases */}
-      {links.length > 0 && (
-        <div style={{ marginBottom: events.length ? 10 : 0 }}>
-          <div style={{ fontSize: 10.5, fontWeight: 800, color: "var(--ink-soft)", marginBottom: 5, textTransform: "uppercase", letterSpacing: "0.04em" }}>Integração entre fases</div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
-            {links.map((link, idx) => (
-              <span key={`flow-link-${idx}`} title={link.detail || ""} className="sk-mono"
-                style={{ fontSize: 10, color: "var(--ink-muted)", border: "1px solid var(--line)", borderRadius: 6, padding: "2px 6px", background: "var(--surface-soft)" }}>
-                {link.from_phase} <span style={{ color: "var(--ink-soft)" }}>{LINK_LABEL[link.kind] || link.kind}</span> {link.to_phase} ×{link.items}
-              </span>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Eventos da linha de raciocínio */}
-      {events.length > 0 && (
-        <div style={{ marginBottom: 10 }}>
-          <div style={{ fontSize: 10.5, fontWeight: 800, color: "var(--ink-soft)", marginBottom: 5, textTransform: "uppercase", letterSpacing: "0.04em" }}>Como o teste pensou</div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 0, borderLeft: "2px solid var(--line)", marginLeft: 4, paddingLeft: 10 }}>
-            {events.map((event, idx) => {
-              const meta = KIND_META[event.kind] || { label: event.kind, color: "var(--ink-soft)" };
-              return (
-                <div key={`flow-event-${idx}`} style={{ position: "relative", padding: "4px 0", borderBottom: idx < events.length - 1 ? "1px solid var(--line-soft)" : "none" }}>
-                  <span style={{ position: "absolute", left: -15, top: 9, width: 8, height: 8, borderRadius: 99, background: meta.color, border: "1.5px solid var(--surface)" }} />
-                  <div style={{ fontSize: 11, color: "var(--ink)", lineHeight: 1.35 }}>
-                    <span className="sk-mono" style={{ color: "var(--ink-soft)", fontSize: 10 }}>{fmtDay(event.at)} {fmtTime(event.at)}</span>{" "}
-                    <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: meta.color, border: `1px solid ${meta.color}`, borderRadius: 4, padding: "0 4px" }}>{meta.label}</span>{" "}
-                    {event.phase_id && <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: "var(--ink)" }}>{event.phase_id}</span>}{" "}
-                    {event.link_phase_id && <span className="sk-mono" style={{ fontSize: 9.5, color: "var(--ink-soft)" }}>⇢ {event.link_phase_id}</span>}{" "}
-                    {event.title}
-                  </div>
-                  {event.detail && <div style={{ fontSize: 10, color: "var(--ink-muted)", lineHeight: 1.35, marginTop: 1 }}>{event.detail}</div>}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* Evolução / aprendizado */}
-      {(evolution.evidence_requeued_items || evolution.redrained_items || evolution.opportunity_items || (evolution.endpoint_followups?.scheduled_items || 0) > 0 || (evolution.learning?.samples || 0) > 0 || (evolution.supervisor_actions || []).length > 0) && (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: 6, fontSize: 10.5, color: "var(--ink-muted)" }}>
-          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Requeues</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.evidence_requeued_items || 0}</strong></div>
-          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Redrenagens</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.redrained_items || 0}</strong></div>
-          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Cheiros</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.opportunity_items || 0}</strong></div>
-          <div title={evolution.endpoint_followups?.last_endpoint ? `Último: ${evolution.endpoint_followups.last_endpoint}` : "Endpoints descobertos enfileirados para teste na hora (P09 execução + P06 headers)"}><span style={{ display: "block", color: "var(--ink-soft)" }}>Endpoints→fila</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.endpoint_followups?.endpoints || 0} · {evolution.endpoint_followups?.scheduled_items || 0}</strong></div>
-          <div><span style={{ display: "block", color: "var(--ink-soft)" }}>Aprendizado</span><strong className="sk-mono" style={{ color: "var(--ink)" }}>{evolution.learning?.samples || 0}{evolution.learning?.ema_precision_avg != null ? ` · ${(evolution.learning.ema_precision_avg * 100).toFixed(0)}%` : ""}</strong></div>
-        </div>
-      )}
-    </div>
-  );
-}
-
 // ─── Painel de detalhe lateral ────────────────────────────────────────────────
 function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenCaptureConsumed }) {
-  const [phases, setPhases] = useState([]);
-  const [breakdown, setBreakdown] = useState(null);
   const [quality, setQuality] = useState(null);
   const [progress, setProgress] = useState(scan?.mission_progress ?? 0);
   const [identities, setIdentities] = useState([]);
   const [showCapture, setShowCapture] = useState(false);
-  const [scanEngine, setScanEngine] = useState(null);
-
-  useEffect(() => { setScanEngine(null); }, [scan?.id]);
 
   useEffect(() => {
     if (!autoOpenCapture) return;
@@ -1383,19 +1169,10 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
     setQuality(null);
     const load = async () => {
       try {
-        const { data } = await client.get(`/api/scans/${scan.id}/phase-monitor`, { _skipToast: true });
-        if (cancelled) return;
-        if (Array.isArray(data?.phases)) setPhases(data.phases);
-        if (data?.mission_progress != null) setProgress(data.mission_progress);
-      } catch { /* silencioso */ }
-      try {
-        const { data } = await client.get(`/api/scans/${scan.id}/phase-breakdown`, { _skipToast: true });
-        if (!cancelled && data?.phases) setBreakdown(data);
-      } catch { /* silencioso */ }
-      try {
         const terminal = TERMINAL_STATUS.has(scan.status);
         const { data } = await client.get(`/api/scans/${scan.id}/quality${terminal ? "?refresh=true" : ""}`, { _skipToast: true });
         if (!cancelled) setQuality(data || null);
+        if (!cancelled && data?.mission_progress != null) setProgress(data.mission_progress);
       } catch { /* silencioso */ }
     };
     load();
@@ -1409,42 +1186,6 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
   const pct = Math.max(0, Math.min(100, Number(progress || 0)));
   const isLive = ["queued","running","retrying","waiting_for_auth"].includes(scan.status);
   const drawerGapSummary = completedWithGapsSummary(scan, quality);
-
-  const STATUS_BAR = {
-    executed:                     "var(--sev-low-solid)",
-    partial_coverage:             "var(--sev-medium-solid)",
-    attempted_failed:             "var(--sev-critical-solid)",
-    node_completed_tools_skipped: "var(--sev-info-solid)",
-    no_tools_installed:           "var(--line)",
-    node_completed_no_phase_tools:"var(--sev-high-solid)",
-    node_visited_no_tools:        "var(--sev-info-solid)",
-    pending:                      "var(--canvas-muted)",
-    skipped:                      "var(--canvas-muted)",
-  };
-  const STATUS_LABEL = {
-    executed: "OK", partial_coverage: "parcial", attempted_failed: "falhou",
-    node_completed_tools_skipped: "pulada", no_tools_installed: "sem tool",
-    node_visited_no_tools: "visitada", pending: "—", skipped: "—",
-  };
-
-  // Usa breakdown detalhado se disponível, senão usa phase-monitor
-  const rows = breakdown?.phases?.length
-    ? breakdown.phases.map((p) => ({
-        id:     p.phase_id,
-        label:  p.phase_id,
-        status: p.status,
-        pct:    p.pct ?? 0,
-        ok:     p.completed ?? 0,
-        fail:   (p.failed ?? 0) + (p.timeout ?? 0),
-        total:  p.total ?? 0,
-      }))
-    : phases.slice(0, 22).map((p) => ({
-        id:    p.id,
-        label: p.id,
-        status: p.status,
-        pct:   p.status === "executed" ? 100 : p.status === "pending" || p.status === "skipped" ? 0 : 50,
-        ok:    0, fail: 0, total: 0,
-      }));
 
   return (
     /* overlay semitransparente */
@@ -1479,10 +1220,9 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
           </div>
         </div>
 
-        {/* fases */}
+        {/* grafo de exploração + qualidade */}
         <div style={{ flex: 1, overflowY: "auto", padding: "14px 20px" }}>
-          <FlowNarrativePanel scan={scan} />
-          <ExplorationStatusCard scanId={scan.id} scanStatus={scan.status} onEngine={setScanEngine} />
+          <ExplorationStatusCard scanId={scan.id} scanStatus={scan.status} />
           <div style={{ marginTop: 10 }}>
             <EndpointMap scanId={scan.id} />
           </div>
@@ -1490,42 +1230,14 @@ function DetailPanel({ scan, logs, onClose, autoOpenCapture = false, onAutoOpenC
           <ApiScanPanel scan={scan} />
           <BusinessAccessControlPanel quality={quality} scan={scan} />
 
-          {scanEngine === "exploration" ? (
-            /* fluxo attacker: o grafo dirige o scan — fases P01–P22 não existem aqui */
-            <div style={{ marginTop: 12 }}>
-              <div style={{ fontSize: 11, color: "var(--ink-muted)", marginBottom: 8 }}>
-                Este scan roda no <b>fluxo attacker</b>: em vez das fases fixas P01–P22, o planner do grafo
-                decide a próxima ação a partir do que acabou de descobrir (goals → intents → facts).
-              </div>
-              <ExplorationGraphPanel scanId={scan.id} scanStatus={scan.status} />
+          {/* fluxo attacker: o grafo dirige o scan — fases P01–P22 não existem mais */}
+          <div style={{ marginTop: 12 }}>
+            <div style={{ fontSize: 11, color: "var(--ink-muted)", marginBottom: 8 }}>
+              O planner do grafo decide a próxima ação a partir do que acabou de descobrir
+              (goals → intents → facts).
             </div>
-          ) : rows.length === 0 ? (
-            <div style={{ textAlign: "center", color: "var(--ink-muted)", fontSize: 12, padding: "32px 0" }}>Aguardando dados das fases…</div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 0 }}>
-              {rows.map((r) => {
-                const bar = STATUS_BAR[r.status] || "var(--canvas-muted)";
-                const lbl = STATUS_LABEL[r.status] ?? r.status;
-                const hasPct = r.total > 0;
-                return (
-                  <div key={r.id} style={{ display: "grid", gridTemplateColumns: "36px 1fr 40px 56px", gap: 8, alignItems: "center", padding: "5px 0", borderBottom: "1px solid var(--line-soft)" }}>
-                    {/* id */}
-                    <span className="sk-mono" style={{ fontSize: 9.5, fontWeight: 700, color: bar === "var(--canvas-muted)" ? "var(--ink-muted)" : "var(--ink)", background: "var(--surface-soft)", border: "1px solid var(--line)", borderRadius: 4, padding: "2px 3px", textAlign: "center" }}>{r.label}</span>
-                    {/* barra */}
-                    <div style={{ height: 5, borderRadius: 99, background: "var(--canvas-muted)", overflow: "hidden" }}>
-                      <div style={{ width: `${hasPct ? r.pct : r.status === "executed" ? 100 : r.status === "pending" || r.status === "skipped" ? 0 : 45}%`, height: "100%", background: bar, borderRadius: 99, transition: "width .5s" }} />
-                    </div>
-                    {/* % */}
-                    <span className="sk-mono" style={{ fontSize: 9.5, color: "var(--ink-muted)", textAlign: "right" }}>
-                      {hasPct ? `${r.pct}%` : ""}
-                    </span>
-                    {/* status */}
-                    <span style={{ fontSize: 9.5, fontWeight: 700, textAlign: "right", color: bar === "var(--canvas-muted)" ? "var(--ink-muted)" : "var(--ink-soft)" }}>{lbl}</span>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+            <ExplorationGraphPanel scanId={scan.id} scanStatus={scan.status} />
+          </div>
 
           {/* identidades autenticadas */}
           <div style={{ marginTop: 16 }}>

@@ -2781,14 +2781,13 @@ def create_scan(
         ],
     }
     initial_state = merge_api_scan_state(initial_state, api_scan_config)
-    scan_engine = str(getattr(payload, "scan_engine", "") or "").strip().lower()
-    if scan_engine:
-        if scan_engine not in {"operator", "langgraph", "exploration"}:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="scan_engine deve ser 'operator', 'langgraph' ou 'exploration'",
-            )
-        initial_state["scan_engine"] = scan_engine
+    scan_engine = str(getattr(payload, "scan_engine", "") or "").strip().lower() or "exploration"
+    if scan_engine != "exploration":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="O pipeline faseado (P01–P22) não existe mais: o motor de scan é sempre 'exploration' (fluxo attacker dirigido pelo grafo de exploração).",
+        )
+    initial_state["scan_engine"] = scan_engine
     if auth_config:
         initial_state["auth_config"] = auth_config
     if source_config:

@@ -146,12 +146,11 @@ class Settings(BaseSettings):
     offensive_operator_enabled: bool = True
     offensive_operator_phase_queue_enabled: bool = True
     offensive_operator_phase_task_budget: int = 4
-    # Engine única de decisão do scan: "operator" = fila de work items (default
-    # seguro durante a transição) | "langgraph" = grafo supervisor (Fase 1 do
-    # docs/LANGGRAPH_BRAIN_PLAN.md o torna o cérebro). Override por scan via
-    # ScanJob.state_data["scan_engine"]. Se vazio, cai na flag legada
-    # offensive_operator_enabled.
-    scan_engine: str = "operator"
+    # Engine de decisão do scan: "exploration" é o único motor de scans web —
+    # o pipeline faseado P01–P22 foi removido. O valor "operator" só sobrevive
+    # para o fluxo BAS interno (execution_plan=internal_then_external), que
+    # roda por work items do agente, não por fases P.
+    scan_engine: str = "exploration"
     scan_parallelize_default: bool = True
     scan_parallel_target_batch_size: int = 1024
     scan_explicit_inventory_batch_size: int = 10

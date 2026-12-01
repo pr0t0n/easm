@@ -36,7 +36,7 @@ function isControlFact(fact) {
   return String(fact?.summary || "").startsWith("[controle]");
 }
 
-export default function ExplorationStatusCard({ scanId, scanStatus, dark = false, framed = true, onEngine }) {
+export default function ExplorationStatusCard({ scanId, scanStatus, dark = false, framed = true }) {
   const [data, setData] = useState(null);
 
   const load = useCallback(async () => {
@@ -57,12 +57,6 @@ export default function ExplorationStatusCard({ scanId, scanStatus, dark = false
     const t = setInterval(load, 15000);
     return () => clearInterval(t);
   }, [scanId, scanStatus, load]);
-
-  const engine = data?.scan_engine || null;
-
-  useEffect(() => {
-    onEngine?.(engine);
-  }, [engine, onEngine]);
 
   const goals = useMemo(() => (Array.isArray(data?.goals) ? data.goals : []), [data]);
   const facts = useMemo(() => (Array.isArray(data?.facts) ? data.facts : []), [data]);
@@ -96,7 +90,7 @@ export default function ExplorationStatusCard({ scanId, scanStatus, dark = false
           Fluxo attacker
         </span>
         <span className="sk-mono" style={{ fontSize: 9.5, color: c.muted }}>
-          {engine === "exploration" ? "grafo dirige o scan" : "pipeline faseado + grafo observador"}
+          grafo dirige o scan
           {" · "}planner {data.planner_enabled ? "LLM" : "determinístico"}
           {" · "}rodada {exploration.planner_round || 0}
           {exploration.stall_rounds ? ` · stall=${exploration.stall_rounds}` : ""}

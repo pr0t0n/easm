@@ -259,7 +259,7 @@ export default function EndpointMap({ scanId, focusFindingId = null, data: provi
       <div className="sk-eyebrow">Mapa de endpoints — descobertas, análise e decisões</div>
       {recon && (recon.subdomains_discovered > 0 || recon.p01_executions > 0) && (
         <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", fontSize: 10.5, margin: "6px 0 4px", padding: "6px 10px", borderRadius: 6, background: "var(--surface-soft)", border: "1px solid var(--line)" }}>
-          <span style={{ fontWeight: 700, color: "var(--brand-500)" }}>Recon P01/P02</span>
+          <span style={{ fontWeight: 700, color: "var(--brand-500)" }}>Recon</span>
           <span style={{ color: "var(--ink-muted)" }}>
             <strong className="sk-mono" style={{ color: "var(--ink)" }}>{recon.subdomains_discovered}</strong> subdomínios descobertos
           </span>

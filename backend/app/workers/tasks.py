@@ -2802,21 +2802,15 @@ def list_scheduled_worker_groups():
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _resolve_scan_engine(job: "ScanJob") -> str:
-    """Motor de decisão do scan: "operator" (fila de work items) ou "langgraph"
-    (grafo supervisor). Precedência: override por scan em state_data →
-    settings.scan_engine → flag legada offensive_operator_enabled.
-
-    Fase 0 do docs/LANGGRAPH_BRAIN_PLAN.md: uma única fonte de verdade para o
-    motor, sempre registrada em log/auditoria no início do scan.
+    """Motor de decisão do scan. O pipeline faseado P01–P22 foi removido:
+    scans web rodam SEMPRE no motor "exploration" (grafo dirige). "operator"
+    só permanece para o fluxo BAS interno (internal_then_external), que
+    executa work items do agente — não fases P.
     """
     state_data = job.state_data if isinstance(job.state_data, dict) else {}
-    override = str(state_data.get("scan_engine") or "").strip().lower()
-    if override in {"operator", "langgraph"}:
-        return override
-    configured = str(getattr(settings, "scan_engine", "") or "").strip().lower()
-    if configured in {"operator", "langgraph"}:
-        return configured
-    return "operator" if settings.offensive_operator_enabled else "langgraph"
+    if str(state_data.get("execution_plan") or "") == "internal_then_external":
+        return "operator"
+    return "exploration"
 
 
 def _execute_scan(scan_id: int, scan_mode: ScanMode) -> dict:
@@ -2910,6 +2904,20 @@ def _execute_scan(scan_id: int, scan_mode: ScanMode) -> dict:
             metadata={"scan_engine": scan_engine, "scan_mode": scan_mode},
         )
         db.commit()
+
+        if scan_engine == "exploration":
+            # O pipeline faseado não existe mais: scans exploration são
+            # dirigidos pelo tick do grafo (exploration.planner.tick) e nunca
+            # deveriam chegar a este dispatcher. Se chegou, é misdispatch —
+            # não roda fase nenhuma e devolve o scan ao grafo.
+            db.add(ScanLog(
+                scan_job_id=job.id,
+                source="worker",
+                level="WARNING",
+                message="misdispatch: scan exploration chegou ao dispatcher faseado removido — ignorado (o grafo dirige o scan)",
+            ))
+            db.commit()
+            return {"ok": True, "skipped": "exploration_owned_by_graph", "retryable": False}
 
         if scan_engine == "operator":
             from app.services.offensive_operator_runner import run_offensive_operator_scan
