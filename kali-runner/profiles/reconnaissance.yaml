@@ -477,3 +477,36 @@ nuclei_takeover:
         "-rate-limit", "100"]
   timeout: 300
   parser: jsonl
+
+
+# ── Exploration probes (grafo ARTEX-style) — harvest de JS e parâmetros ──────
+
+js_harvest_probe:
+  tool: js-harvest-probe
+  category: recon
+  phase: RECONNAISSANCE
+  description: "Harvest estático de bundles JS (Phase 1/1b estilo ARTEX): baixa o HTML da raiz, descobre scripts e chunks lazy (webpack/Vite), extrai API paths com janela âncora de params (params/data/body do callsite). A superfície REST de SPA vive nos bundles — crawl BFS e katana não baixam chunks nem fazem a janela âncora."
+  cmd: ["python3", "/app/profiles/js_harvest_probe.py", "{target}"]
+  timeout: 180
+  allowed_return_codes: [0]
+  parser: raw
+
+runtime_harvest_probe:
+  tool: runtime-harvest-probe
+  category: recon
+  phase: RECONNAISSANCE
+  description: "Harvest runtime de SPA com stubs L1/L2/L3 via CDP (estilo ARTEX runtime_harvest+preload): injeta preload document-start que stuba auth/bootstrap (L1), reescreve respostas 'não autenticado' (L2) e catch-all /api/* (L3), abre a UI sem credencial e captura os XHRs reais que passam. Medida de exposição autenticada quando não há self-register."
+  cmd: ["python3", "/app/profiles/runtime_harvest_probe.py", "{target}"]
+  timeout: 180
+  allowed_return_codes: [0]
+  parser: raw
+
+param_infer_probe:
+  tool: param-infer-probe
+  category: recon
+  phase: RECONNAISSANCE
+  description: "Descoberta de parâmetros por inferência de erro (Phase 5c estilo ARTEX): manda o request incompleto e lê as mensagens 400/422 do alvo ('field x is required') para revelar parâmetros obrigatórios que crawl e fuzzing de nomes não veem. Recon de parâmetro, sem payload destrutivo."
+  cmd: ["python3", "/app/profiles/param_infer_probe.py", "{target}"]
+  timeout: 120
+  allowed_return_codes: [0]
+  parser: raw

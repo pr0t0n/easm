@@ -1049,3 +1049,330 @@ def test_family_depth_refuta_so_com_mecanismos_distintos():
     db_shallow = FakeDb({ScanIntent: intents[:1], ScanFact: facts3[:1], Finding: []})
     measured, met = goals.evaluate_goal_acceptance(db_shallow, goal)
     assert not met and measured < 100.0
+
+
+# ── tool_intel (toolset com visão de RAG) ─────────────────────────────────────
+
+from app.core.config import settings as executor_settings  # noqa: E402
+
+
+def test_enriched_tool_catalog_mescla_rag_stats_e_cadeia(monkeypatch):
+    from app.services.exploration import tool_intel
+
+    monkeypatch.setattr(tool_intel, "_books_for_open_families", lambda db, sid: {
+        "sqli": {
+            "tools": ["sqlmap", "nuclei-sqli"],
+            "techniques": [{"name": "error-based"}, {"name": "boolean-blind"}],
+            "proof": {"signal": "tabelas enumeradas provam exfiltração"},
+        },
+    })
+    monkeypatch.setattr(tool_intel, "_tool_stats_platform", lambda db: {"sqlmap": 7})
+    monkeypatch.setattr(tool_intel, "_depth_chain", lambda: {"sqlmap": "sqlmap-schema-enum"})
+
+    catalog = tool_intel.enriched_tool_catalog(FakeDb(), 1)
+
+    sqlmap = catalog["sqlmap"]
+    assert sqlmap["familias_que_serve"] == ["sqli"]
+    assert sqlmap["rank_h1"] == 1
+    assert "error-based" in sqlmap["tecnicas_h1"]
+    assert sqlmap["sinal_de_prova"] == "tabelas enumeradas provam exfiltração"
+    assert sqlmap["proximo_elo"] == "sqlmap-schema-enum"
+    assert sqlmap["provas_plataforma"] == 7
+
+    # rank 2 para a segunda tool do livro; sem stats nem cadeia os campos somem
+    nuclei = catalog["nuclei-sqli"]
+    assert nuclei["rank_h1"] == 2
+    assert "provas_plataforma" not in nuclei
+    assert "proximo_elo" not in nuclei
+
+    # ferramenta fora de qualquer livro: só a descrição estática
+    assert set(catalog["nikto"].keys()) == {"descricao"}
+
+
+def test_tool_catalog_situational_fallback_estatico_quando_rag_falha(monkeypatch):
+    from app.services.exploration import tool_intel
+
+    monkeypatch.setattr(planner.settings, "exploration_tool_rag_enabled", True)
+
+    def _boom(db, sid):
+        raise RuntimeError("rag fora do ar")
+
+    monkeypatch.setattr(tool_intel, "enriched_tool_catalog", _boom)
+    assert planner._tool_catalog_for_situational(FakeDb(), 1) == planner.PLANNER_TOOL_CATALOG
+
+    monkeypatch.setattr(planner.settings, "exploration_tool_rag_enabled", False)
+    assert planner._tool_catalog_for_situational(FakeDb(), 1) == planner.PLANNER_TOOL_CATALOG
+
+
+def test_prompt_mission_total_sem_hitl_e_sem_autocensura():
+    prompt = planner.SYSTEM_PROMPT
+    assert "NAO HA HUMANO NO LOOP" in prompt
+    assert "SEM AUTOCENSURA" in prompt
+    assert "TODAS as vulnerabilidades" in prompt
+    assert "guardrail" in prompt
+
+
+# ── loop throughput: dreno paralelo ───────────────────────────────────────────
+
+def test_run_open_intents_serial_quando_workers_1(monkeypatch):
+    intents = [_intent(id=i, state="open") for i in (1, 2, 3)]
+    queue = list(intents)
+    monkeypatch.setattr(
+        executor, "claim_next_intent",
+        lambda db, sid, owner="exploration-executor": queue.pop(0) if queue else None,
+    )
+    executed: list[int] = []
+    monkeypatch.setattr(
+        executor, "execute_intent",
+        lambda db, job, intent, execution_context="external": (
+            executed.append(intent.id) or {"intent_id": intent.id, "terminal": "done"}
+        ),
+    )
+    monkeypatch.setattr(executor_settings, "exploration_parallel_executions", 1)
+    monkeypatch.setattr(executor_settings, "exploration_drain_limit", 6)
+
+    outcomes = executor.run_open_intents(FakeDb(), SimpleNamespace(id=1))
+    assert executed == [1, 2, 3]
+    assert [o["terminal"] for o in outcomes] == ["done", "done", "done"]
+
+
+def test_run_open_intents_fronteira_vazia(monkeypatch):
+    monkeypatch.setattr(executor, "claim_next_intent", lambda db, sid, owner="x": None)
+    assert executor.run_open_intents(FakeDb(), SimpleNamespace(id=1)) == []
+
+
+def test_run_open_intents_paralelo_commita_claims_e_roda_threads(monkeypatch):
+    from app.db import session as session_mod
+    from app.models.models import ScanJob
+
+    intents = [_intent(id=i, state="open") for i in (1, 2, 3, 4)]
+    queue = list(intents)
+    monkeypatch.setattr(
+        executor, "claim_next_intent",
+        lambda db, sid, owner="exploration-executor": queue.pop(0) if queue else None,
+    )
+    monkeypatch.setattr(executor_settings, "exploration_parallel_executions", 3)
+    monkeypatch.setattr(executor_settings, "exploration_drain_limit", 6)
+
+    executed: list[int] = []
+
+    def _fake_execute(db, job, intent, execution_context="external"):
+        executed.append(intent.id)
+        return {"intent_id": intent.id, "terminal": "done"}
+
+    monkeypatch.setattr(executor, "execute_intent", _fake_execute)
+
+    class ThreadDb(FakeDb):
+        def get(self, model, pk):
+            return next((r for r in self.rows_by_model.get(model, []) if getattr(r, "id", None) == pk), None)
+
+        def close(self):
+            return None
+
+    thread_db = ThreadDb({ScanIntent: intents, ScanJob: [SimpleNamespace(id=1)]})
+    monkeypatch.setattr(session_mod, "SessionLocal", lambda: thread_db)
+
+    commits: list[bool] = []
+
+    class MainDb(FakeDb):
+        def commit(self):
+            commits.append(True)
+            super().commit()
+
+    outcomes = executor.run_open_intents(MainDb(), SimpleNamespace(id=1))
+
+    # os 4 intents foram drenados (1 commit dos claims antes das threads)
+    assert sorted(executed) == [1, 2, 3, 4]
+    assert len(outcomes) == 4
+    assert commits, "claims precisam ser commitados antes do despacho paralelo"
+
+
+# ── probes estilo ARTEX (catálogo, mapping, parsers, goals, executor) ─────────
+
+def test_planner_catalog_tem_novos_probes():
+    for tool in (
+        "js-harvest-probe", "runtime-harvest-probe", "param-infer-probe",
+        "waf-bypass-probe", "variant-replay-probe",
+    ):
+        assert tool in planner.PLANNER_TOOL_CATALOG
+
+
+def test_kali_profile_mapping_novos_probes():
+    import app.services.kali_executor as kx
+
+    esperado = {
+        "js-harvest-probe": "js_harvest_probe",
+        "runtime-harvest-probe": "runtime_harvest_probe",
+        "param-infer-probe": "param_infer_probe",
+        "waf-bypass-probe": "waf_bypass_probe",
+        "variant-replay-probe": "variant_replay_probe",
+    }
+    for tool, profile in esperado.items():
+        assert kx.profile_for_tool(tool) == profile
+
+
+def test_parser_waf_bypass_json():
+    from app.services.family_test_runner import PARSERS, parser_name_for_tool
+
+    parser = PARSERS[parser_name_for_tool("waf-bypass-probe")]
+    stdout = '{"blocked": true, "bypassed": true, "bypasses": [{"technique": "url_encode", "status": 200}]}'
+    proofs = parser(stdout)
+    assert len(proofs) == 1
+    assert proofs[0]["severity"] == "high"
+    assert proofs[0]["template"] == "waf-bypass:url_encode"
+    assert parser('{"blocked": true, "bypassed": false, "bypasses": []}') == []
+
+
+def test_parser_variant_replay_json():
+    from app.services.family_test_runner import PARSERS, parser_name_for_tool
+
+    parser = PARSERS[parser_name_for_tool("variant-replay-probe")]
+    stdout = '{"results": [{"technique": "case", "status": 200, "reflected": true}]}'
+    proofs = parser(stdout)
+    assert len(proofs) == 1
+    assert proofs[0]["severity"] == "medium"
+    assert parser('{"results": [{"technique": "case", "status": 403, "reflected": true}]}') == []
+
+
+def test_parser_name_for_tool_mapeia_novos():
+    from app.services.family_test_runner import parser_name_for_tool
+
+    assert parser_name_for_tool("waf-bypass-probe") == "waf_bypass_json"
+    assert parser_name_for_tool("variant-replay-probe") == "variant_replay_json"
+
+
+def test_goals_materializa_waf_bypass_de_control_facts(monkeypatch):
+    monkeypatch.setattr(goals, "_family_win_conditions_with_db", lambda db, fam: [])
+    fact = _fact(summary="[controle] waf: cloudflare", intent_id=None)
+    db = FakeDb({ScanFact: [fact]})
+    created = goals.materialize_family_goals(db, SimpleNamespace(id=1))
+    assert any(g.vuln_class == "waf_bypass" for g in created)
+    goals_criados = [o for o in db.added if isinstance(o, ScanGoal)]
+    assert any(g.vuln_class == "waf_bypass" and g.source == "family" for g in goals_criados)
+
+
+def test_execute_intent_discovery_probe_nao_marca_negativo(monkeypatch):
+    import app.services.kali_executor as kx
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+
+    stdout = (
+        '{"type":"endpoint","method":"GET","path":"/api/users"}\n'
+        '{"type":"param","path":"/api/users","fields":["id","name"]}\n'
+        '{"type":"summary","endpoints":1}'
+    )
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": f"{tool} {target}",
+            "stdout": stdout, "duration_seconds": 1.0,
+        },
+    )
+    intent = _intent(
+        state="running", family_id="recon",
+        intent_metadata={"type": "kali_action", "action": {"tool": "js-harvest-probe", "target": "http://t", "args": []}},
+    )
+    db = FakeDb()
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "done"
+    facts_created = [o for o in db.added if isinstance(o, ScanFact)]
+    assert facts_created and all(f.negative is False for f in facts_created)
+    endpoints = [o for o in db.added if isinstance(o, OffensiveEndpoint)]
+    assert endpoints and "/api/users" in endpoints[0].url
+    params = [o for o in db.added if isinstance(o, OffensiveParameter)]
+    assert {p.name for p in params} == {"id", "name"}
+
+
+def test_waf_bypass_familia_canonica():
+    from app.services.test_families import CANONICAL_FAMILY_IDS
+    from app.services.vuln_family import classify_family
+
+    assert "waf_bypass" in CANONICAL_FAMILY_IDS
+    assert classify_family(title="WAF bypass confirmado no endpoint") == "waf_bypass"
+
+
+# ── assets externos declarados pela aplicação (fluxo ARTEX cloud-asset) ──────
+
+def test_execute_intent_js_harvest_registra_asset_externo_e_expande_escopo(monkeypatch):
+    import app.services.kali_executor as kx
+    from app.models.models import OffensiveAsset, ScanJob
+    from app.services.exploration import admission
+
+    stdout = (
+        '{"type":"endpoint","method":"GET","path":"/api/users"}\n'
+        '{"type":"external_ref","host":"svc-externo.examplecloud.io",'
+        '"url":"https://svc-externo.examplecloud.io/api/v1","context":"fetch(baseUrl)"}\n'
+        '{"type":"summary","endpoints":1,"external_refs":1}'
+    )
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": f"{tool} {target}",
+            "stdout": stdout, "duration_seconds": 1.0,
+        },
+    )
+    intent = _intent(
+        state="running", family_id="recon",
+        intent_metadata={"type": "kali_action", "action": {"tool": "js-harvest-probe", "target": "http://t", "args": []}},
+    )
+    db = FakeDb({ScanJob: [SimpleNamespace(id=1, target_query="http://t")]})
+    out = executor.execute_intent(db, SimpleNamespace(id=1), intent)
+    assert out["terminal"] == "done"
+    assets = [o for o in db.added if isinstance(o, OffensiveAsset)]
+    assert len(assets) == 1
+    assert assets[0].host == "svc-externo.examplecloud.io"
+    assert assets[0].asset_type == "related_external"
+    assert assets[0].in_scope is True
+    facts_created = [o for o in db.added if isinstance(o, ScanFact)]
+    assert any("[asset_externo]" in str(f.summary or "") for f in facts_created)
+    # admission passa a aceitar intents contra o host externo declarado
+    db.rows_by_model[OffensiveAsset] = assets
+    assert admission._target_in_scope(db, 1, "https://svc-externo.examplecloud.io/api/v1") is True
+    assert admission._target_in_scope(db, 1, "https://nao-declarado.example.io/") is False
+
+
+def test_scan_scope_inclui_assets_externos_declarados():
+    from app.models.models import OffensiveAsset, ScanJob
+    from app.services.scan_scope import authorized_scope_for_scan
+
+    externo = OffensiveAsset(
+        scan_job_id=1, asset_type="related_external",
+        host="svc-externo.examplecloud.io",
+        url="https://svc-externo.examplecloud.io/api", in_scope=True,
+    )
+    web = OffensiveAsset(scan_job_id=1, asset_type="web", host="outro-host.io", in_scope=True)
+    db = FakeDb({
+        ScanJob: [SimpleNamespace(id=1, target_query="http://alvo.com")],
+        OffensiveAsset: [externo, web],
+    })
+    scope = authorized_scope_for_scan(db, 1)
+    assert "alvo.com" in scope
+    assert "svc-externo.examplecloud.io" in scope
+    assert "outro-host.io" not in scope  # só related_external expande o escopo
+
+
+def test_situational_expoe_assets_externos_para_llm():
+    from app.models.models import OffensiveAsset
+
+    asset = OffensiveAsset(
+        scan_job_id=1, asset_type="related_external",
+        host="svc-externo.examplecloud.io",
+        url="https://svc-externo.examplecloud.io/api", in_scope=True,
+        source_tool="js-harvest-probe",
+        asset_metadata={"context": "fetch(baseUrl)"},
+    )
+    db = FakeDb({OffensiveAsset: [asset]})
+    job = SimpleNamespace(id=1, target_query="http://t", status="running", state_data={})
+    situational = planner.build_situational(db, job)
+    hosts = [a["host"] for a in situational["assets_externos"]]
+    assert hosts == ["svc-externo.examplecloud.io"]
+
+
+def test_situational_expoe_taxonomia_das_familias_com_goal_aberto():
+    db = FakeDb({ScanGoal: [_goal(status="open", vuln_class="xss")], ScanIntent: []})
+    job = SimpleNamespace(id=1, target_query="http://t", status="running", state_data={})
+    situational = planner.build_situational(db, job)
+    taxonomia = situational["taxonomia"]
+    assert len(taxonomia) == 1
+    assert taxonomia[0]["family"] == "xss"
+    assert any(t.startswith("WSTG-INJT-01") for t in taxonomia[0]["wstg_tests"])
+    assert any(c.startswith("CWE-79") for c in taxonomia[0]["cwe"])

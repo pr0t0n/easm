@@ -2956,6 +2956,7 @@ def persist_finding_dicts(
     """
     from app.models.models import Finding, ScanLog
     from app.services.scan_scope import (
+        authorized_scope_for_scan,
         authorized_scope_from_target_query,
         out_of_scope_hosts_for_finding,
     )
@@ -2963,7 +2964,15 @@ def persist_finding_dicts(
     created = 0
     scope_rejected = 0
     scope_rejected_hosts: set[str] = set()
-    authorized_scope = authorized_scope_from_target_query(str(getattr(job, "target_query", "") or ""))
+    # Escopo completo do scan: target_query + assets externos declarados pela
+    # própria aplicação (harvest JS/runtime) — sem isso, findings nos assets
+    # expandidos seriam rejeitados como out-of-scope.
+    try:
+        authorized_scope = authorized_scope_for_scan(db, int(getattr(job, "id", 0) or 0))
+    except Exception:
+        authorized_scope = []
+    if not authorized_scope:
+        authorized_scope = authorized_scope_from_target_query(str(getattr(job, "target_query", "") or ""))
     for f in raw_findings:
         title = str(f.get("title") or "").strip()[:500]
         severity = str(f.get("severity") or "info").lower()
@@ -3021,6 +3030,30 @@ def persist_finding_dicts(
                     }
             except Exception:
                 pass
+
+        # ── Enriquecimento de taxonomia (CWE/WSTG/ATT&CK — visão ARTEX) ────
+        # Finding sem CWE ganha a CWE primária da família; toda finding leva
+        # refs metodológicas (WSTG/ATT&CK) para relatório e leitura da LLM.
+        try:
+            from app.services.security_taxonomy import default_cwe_for_family, taxonomy_for_family
+            from app.services.test_families import canonical_family_id as _canon_family
+            from app.services.vuln_family import classify_family as _classify_family
+
+            _family = _canon_family(details.get("vuln_family")) or _classify_family(title=title, tool=tool_col)
+            if _family:
+                if not (details.get("cwe_id") or details.get("cwe")):
+                    _cwe = default_cwe_for_family(_family)
+                    if _cwe:
+                        details["cwe_id"] = _cwe["id"].replace("CWE-", "")
+                        details["cwe_name"] = _cwe["name"]
+                        details["cwe_url"] = _cwe["url"]
+                if not details.get("taxonomy_refs"):
+                    _refs = taxonomy_for_family(_family)
+                    _tax = {src: [e["id"] for e in entries] for src, entries in _refs.items() if entries}
+                    if _tax:
+                        details["taxonomy_refs"] = _tax
+        except Exception:
+            pass
 
         if not title or not domain_col:
             continue

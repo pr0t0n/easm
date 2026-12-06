@@ -319,9 +319,45 @@ def authorized_scope_for_scan(db: Session, scan_id: int) -> list[str]:
     actually created against — mirroring the root used elsewhere for
     subdomain-scope checks (scan_intelligence._canonical_in_scope_host).
     `target_query` may hold more than one target (comma or newline
-    separated), so every piece is normalized and returned.
+    separated), so every piece is normalized and returned. On top of that,
+    hosts the application itself declares in its own code (JS/runtime
+    harvest — backends, cloud services, APIs it calls) join the scope:
+    they are the target's architecture, and the expansion is auditable via
+    the [asset_externo] fact recorded at discovery time.
     """
     job = db.query(ScanJob).filter(ScanJob.id == scan_id).first()
     if not job:
         return []
-    return authorized_scope_from_target_query(str(job.target_query or ""))
+    roots = authorized_scope_from_target_query(str(job.target_query or ""))
+    for host in _related_external_hosts(db, scan_id):
+        if host not in roots:
+            roots.append(host)
+    return roots
+
+
+def _related_external_hosts(db: Session, scan_id: int, *, limit: int = 40) -> list[str]:
+    """Hosts externos declarados pela própria aplicação (harvest JS/runtime).
+
+    Cap de 40 para conter explosão de escopo; hosts iguais ao domínio do
+    alvo nunca chegam aqui (o merge no executor já os filtra).
+    """
+    try:
+        from app.models.models import OffensiveAsset
+
+        rows = (
+            db.query(OffensiveAsset)
+            .filter(OffensiveAsset.scan_job_id == int(scan_id))
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — sem tabela/sessão: escopo fica no target_query
+        return []
+    hosts: list[str] = []
+    for row in rows:
+        if str(getattr(row, "asset_type", "") or "") != "related_external":
+            continue
+        host = str(getattr(row, "host", "") or "").strip().lower()
+        if host and host not in hosts:
+            hosts.append(host)
+        if len(hosts) >= limit:
+            break
+    return hosts

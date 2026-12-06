@@ -165,6 +165,22 @@ def _allowed_target_hosts(db, scan_job_id: int) -> set[str]:
                 parts = host.split(".")
                 if len(parts) > 2:
                     hosts.add(".".join(parts[-2:]))
+        # hosts externos que a própria aplicação declara (harvest JS/runtime):
+        # arquitetura do alvo — o escopo real foi expandido em scan_scope,
+        # e a admissão precisa aceitar intents contra eles.
+        try:
+            from app.models.models import OffensiveAsset
+
+            for row in db.query(OffensiveAsset).filter(
+                OffensiveAsset.scan_job_id == int(scan_job_id)
+            ).all():
+                if str(getattr(row, "asset_type", "") or "") != "related_external":
+                    continue
+                ext_host = str(getattr(row, "host", "") or "").strip().lower()
+                if ext_host:
+                    hosts.add(ext_host)
+        except Exception:  # noqa: BLE001 — sem tabela: escopo fica no target_query
+            pass
         return hosts
     except Exception:  # noqa: BLE001
         return set()

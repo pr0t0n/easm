@@ -108,6 +108,26 @@ def compute_methodology_coverage(db: Session, scan_id: int) -> dict:
     untested = [f for f in METHODOLOGY_FAMILIES if f not in tested]
     total = len(METHODOLOGY_FAMILIES)
     coverage_pct = int(len(tested) / total * 100) if total else 0
+
+    # Cobertura WSTG (visão ARTEX): cada família exercitada cobre os testes
+    # WSTG mapeados para ela; o delta contra o pack inteiro mostra quais
+    # áreas da metodologia OWASP o scan ainda não exerceu.
+    wstg_block: dict = {}
+    try:
+        from app.services.security_taxonomy import all_wstg_categories, wstg_categories_for_families
+
+        wstg_all = all_wstg_categories()
+        wstg_covered = wstg_categories_for_families(tested)
+        wstg_block = {
+            "total_categories": len(wstg_all),
+            "covered_categories": len(wstg_covered),
+            "coverage_pct": int(len(wstg_covered) / len(wstg_all) * 100) if wstg_all else 0,
+            "covered": {cat: len(ids) for cat, ids in wstg_covered.items()},
+            "uncovered": [cat for cat in wstg_all if cat not in wstg_covered],
+        }
+    except Exception:  # noqa: BLE001 — taxonomia nunca derruba o scorecard
+        pass
+
     return {
         "total_families": total,
         "tested_count": len(tested),
@@ -116,4 +136,5 @@ def compute_methodology_coverage(db: Session, scan_id: int) -> dict:
         "tested": sorted(tested),
         "produced": sorted(produced),
         "untested": [{"family": f, "label": family_label(f)} for f in untested],
+        "wstg": wstg_block,
     }

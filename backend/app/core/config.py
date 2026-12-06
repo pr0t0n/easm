@@ -170,6 +170,16 @@ class Settings(BaseSettings):
     # 1200s travava o tick por dezenas de minutos e bloqueava o planner loop.
     exploration_kali_max_wait_seconds: int = 240
     exploration_intent_budget_seconds: int = 600
+    # Capacidade do loop: quantos intents a fronteira drena por tick e com
+    # quanta concorrência. A execução é I/O-bound (HTTP poll ao kali-runner,
+    # que já tem lanes fast/slow próprias) — dreno serial de 2 intents/tick
+    # era o gargalo de throughput do grafo.
+    exploration_drain_limit: int = 6
+    exploration_parallel_executions: int = 3
+    # Toolset com visão de RAG: o situational do planner passa a carregar, por
+    # ferramenta, as famílias que ela serve, técnicas rankeadas H1, sinal de
+    # prova e o histórico de provas da plataforma — conhecimento, não contrato.
+    exploration_tool_rag_enabled: bool = True
     # Capacidade por classe de recurso — alinhadas com KALI_MAX_PARALLEL=100.
     # cap_light=60: httpx/whatweb/subfinder — leves, I/O-bound, escalam bem.
     # cap_medium=40: nuclei/ffuf/dalfox — CPU+net moderado.

@@ -50,6 +50,11 @@ DEPTH_CHAIN: dict[str, str] = {
     "nuclei-ssti": "interactsh-client",
 }
 
+# Probes de discovery estilo ARTEX: o resultado deles É inventário (endpoints/
+# parâmetros), não finding — o executor faz merge no mapa ofensivo e o intent
+# nunca é marcado como "probe sem prova" por não gerar proof.
+DISCOVERY_PROBE_TOOLS = {"js-harvest-probe", "runtime-harvest-probe", "param-infer-probe"}
+
 
 def claim_next_intent(db, scan_job_id: int, *, owner: str = "exploration-executor") -> ScanIntent | None:
     """Claim atômico: só um worker consegue transicionar open → running."""
@@ -167,10 +172,13 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
     # estabelecida é habilitação — nenhum dos dois é "probe sem prova".
     _intent_type = str(dict(intent.intent_metadata or {}).get("type") or "")
     is_recon = _intent_type in {"recon_bootstrap", "recon_auth"}
+    action_tool = str(dict(action or {}).get("tool") or "") if action else ""
+    is_discovery_probe = action_tool in DISCOVERY_PROBE_TOOLS
     negative = (
         terminal == "done"
         and not _has_proof(result)
         and not is_recon
+        and not is_discovery_probe
         and not result.get("session_established")
     )
     fact = record_fact(
@@ -380,6 +388,16 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         )
         _bind_proof_artifacts(db, job, intent, tool, target, command, proofs, stdout, execution_context)
 
+    # Probes de discovery: o resultado é inventário — fazer merge no mapa
+    # ofensivo (endpoints/parâmetros + assets externos declarados pela app)
+    # que alimenta goals, famílias, planner e o authorized_scope do scan.
+    discovery_counts = {"endpoints_discovered": 0, "params_discovered": 0, "external_assets": 0}
+    if status == "executed" and tool in DISCOVERY_PROBE_TOOLS:
+        try:
+            discovery_counts = _merge_probe_inventory(db, job, tool, target, stdout)
+        except Exception:  # noqa: BLE001 — merge de inventário nunca derruba o intent
+            logger.exception("exploration executor: merge de discovery falhou intent=%s", intent.id)
+
     family_id = str(intent.family_id or "")
     signals = extract_signals(stdout, family_id=family_id)
     controls = detect_security_controls(stdout)
@@ -402,6 +420,12 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         f"{tool} em {target}: {status}"
         + (f" em {int(duration)}s" if isinstance(duration, (int, float)) else "")
         + (" | sessão autenticada estabelecida" if session_established else "")
+        + (
+            f" | discovery: {discovery_counts['endpoints_discovered']} endpoints/"
+            f"{discovery_counts['params_discovered']} parâmetros/"
+            f"{discovery_counts['external_assets']} assets externos"
+            if tool in DISCOVERY_PROBE_TOOLS and status == "executed" else ""
+        )
         + (f" | {' / '.join(line.strip()[:120] for line in signal_lines)}" if signal_lines else "")
     )
     return {
@@ -415,7 +439,236 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         "controls": controls,
         "chain": chain,
         "session_established": session_established,
+        "endpoints_discovered": discovery_counts["endpoints_discovered"],
+        "params_discovered": discovery_counts["params_discovered"],
+        "external_assets": discovery_counts["external_assets"],
     }
+
+
+def _merge_probe_inventory(db, job: ScanJob, tool: str, target: str, stdout: str) -> dict[str, int]:
+    """Merge do inventário emitido pelos probes de discovery no mapa ofensivo.
+
+    - js-harvest-probe: linhas JSON ``type=endpoint`` (path relativo, método
+      inferido do JS) e ``type=param`` (campos por path);
+    - runtime-harvest-probe: JSON único ``api_requests[]`` com URL completa,
+      método e body (postData) reais capturados no browser;
+    - param-infer-probe: linhas JSON ``{"param","location"}`` — parâmetros
+      obrigatórios revelados pelo diff 400/422 do próprio endpoint.
+
+    Dedupe pela mesma disciplina do recon bootstrap (method + normalized_url;
+    params por endpoint+name+location).
+    """
+    import json as _json
+    from urllib.parse import urljoin, urlparse
+
+    from app.models.models import OffensiveAsset, OffensiveEndpoint, OffensiveParameter
+
+    counts = {"endpoints_discovered": 0, "params_discovered": 0, "external_assets": 0}
+    base_url = str(target or "").strip()
+    if not base_url:
+        return counts
+    parsed_base = urlparse(base_url if base_url.startswith(("http://", "https://")) else f"http://{base_url}")
+    base_origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+    base_host = (parsed_base.hostname or "").lower()
+
+    existing_eps = (
+        db.query(OffensiveEndpoint)
+        .filter(OffensiveEndpoint.scan_job_id == int(job.id))
+        .all()
+    )
+    by_key = {(str(ep.method or "GET").upper(), str(ep.normalized_url or "")): ep for ep in existing_eps}
+    existing_params = (
+        db.query(OffensiveParameter)
+        .filter(OffensiveParameter.scan_job_id == int(job.id))
+        .all()
+    )
+    param_keys = {(int(p.endpoint_id), str(p.name or ""), str(p.location or "")) for p in existing_params}
+    existing_assets = (
+        db.query(OffensiveAsset)
+        .filter(OffensiveAsset.scan_job_id == int(job.id))
+        .all()
+    )
+    external_hosts = {
+        str(a.host or "").lower()
+        for a in existing_assets
+        if str(a.asset_type or "") == "related_external"
+    }
+    scan_id = int(job.id)
+    tool_name = str(tool)
+
+    MAX_EXTERNAL_ASSETS = 40
+    MAX_AUDIT_FACTS = 6
+
+    def _add_external_asset(host: str, url: str, context: str) -> None:
+        """Host externo que o código da aplicação declara → OffensiveAsset.
+
+        A aplicação declara a própria arquitetura — esses hosts entram no
+        authorized_scope do scan (scan_scope.authorized_scope_for_scan) e a
+        LLM do planner é quem analisa e classifica cada um. A expansão é
+        auditável via fact [asset_externo].
+        """
+        host = str(host or "").strip().lower()
+        if not host or host == base_host or host.endswith(f".{base_host}"):
+            return  # mesmo domínio — já coberto pelo recon de escopo
+        if host in external_hosts or len(external_hosts) >= MAX_EXTERNAL_ASSETS:
+            return
+        external_hosts.add(host)
+        db.add(OffensiveAsset(
+            scan_job_id=scan_id,
+            asset_type="related_external",
+            host=host[:255],
+            url=str(url or "")[:2000],
+            root_domain="",
+            in_scope=True,
+            source_tool=tool_name,
+            confidence=65,
+            asset_metadata={
+                "declared_by": "application_code",
+                "context": str(context or "")[:160],
+                "scope_note": "host declarado pela propria aplicacao; adicionado ao authorized_scope do scan",
+            },
+        ))
+        db.flush()
+        counts["external_assets"] += 1
+        if counts["external_assets"] <= MAX_AUDIT_FACTS:
+            record_fact(
+                db,
+                scan_id,
+                summary=f"[asset_externo] aplicação declara host externo: {host}",
+                detail=f"via {tool_name} | url={str(url or '')[:200]} | contexto={str(context or '')[:200]}",
+                confidence="observed",
+                family_id="recon",
+                emit_event=True,
+            )
+
+    def _add_endpoint(url: str, method: str):
+        url = str(url or "").strip()
+        if not url.startswith(("http://", "https://")):
+            url = urljoin(base_origin + "/", url.lstrip("/"))
+        method = str(method or "GET").upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+            method = "GET"
+        normalized = _normalized(url)[:1000]
+        key = (method, normalized)
+        ep = by_key.get(key)
+        if ep is not None:
+            return ep
+        ep = OffensiveEndpoint(
+            scan_job_id=scan_id,
+            url=url[:4000],
+            normalized_url=normalized,
+            method=method,
+            source_tool=tool_name,
+            discovered_from=base_url[:4000],
+            confidence=70,
+            tags=["probe_discovery"],
+        )
+        db.add(ep)
+        db.flush()
+        by_key[key] = ep
+        counts["endpoints_discovered"] += 1
+        return ep
+
+    def _add_param(ep, name: str, location: str, sample: str = "") -> None:
+        name = str(name or "").strip()[:160]
+        if not name:
+            return
+        location = str(location or "query")[:40]
+        key = (int(ep.id), name, location)
+        if key in param_keys:
+            return
+        param_keys.add(key)
+        db.add(OffensiveParameter(
+            scan_job_id=scan_id,
+            endpoint_id=int(ep.id),
+            name=name,
+            location=location,
+            sample_value=str(sample or "")[:400],
+            source_tool=tool_name,
+        ))
+        counts["params_discovered"] += 1
+
+    def _json_lines() -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for raw in str(stdout or "").splitlines():
+            line = raw.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = _json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+        return out
+
+    if tool == "js-harvest-probe":
+        path_to_ep: dict[str, Any] = {}
+        for obj in _json_lines():
+            if str(obj.get("type") or "") != "endpoint":
+                continue
+            path = str(obj.get("path") or "").strip()
+            if not path:
+                continue
+            ep = _add_endpoint(path, str(obj.get("method") or "GET"))
+            path_to_ep[path] = ep
+        for obj in _json_lines():
+            if str(obj.get("type") or "") != "param":
+                continue
+            path = str(obj.get("path") or "").strip()
+            ep = path_to_ep.get(path)
+            if ep is None:
+                continue
+            location = "query" if str(ep.method or "GET").upper() == "GET" else "body"
+            for field in list(obj.get("fields") or [])[:20]:
+                _add_param(ep, str(field), location)
+        for obj in _json_lines():
+            if str(obj.get("type") or "") != "external_ref":
+                continue
+            _add_external_asset(
+                str(obj.get("host") or ""),
+                str(obj.get("url") or ""),
+                str(obj.get("context") or ""),
+            )
+    elif tool == "runtime-harvest-probe":
+        objs = _json_lines()
+        payload = objs[-1] if objs else {}
+        for req in list(payload.get("api_requests") or [])[:100]:
+            url = str(req.get("url") or "").strip()
+            if not url:
+                continue
+            ep = _add_endpoint(url, str(req.get("method") or "GET"))
+            post_data = req.get("postData")
+            body_keys: list[str] = []
+            if isinstance(post_data, str) and post_data.strip().startswith("{"):
+                try:
+                    parsed_body = _json.loads(post_data)
+                    if isinstance(parsed_body, dict):
+                        body_keys = [str(k) for k in parsed_body.keys()][:20]
+                except ValueError:
+                    body_keys = []
+            for key in body_keys:
+                _add_param(ep, key, "body")
+        for ref in list(payload.get("external_refs") or [])[:40]:
+            _add_external_asset(
+                str(ref.get("host") or ""),
+                str(ref.get("url") or ""),
+                f"xhr {str(ref.get('method') or 'GET')}",
+            )
+    elif tool == "param-infer-probe":
+        normalized_target = _normalized(base_url)[:1000]
+        for obj in _json_lines():
+            param = str(obj.get("param") or "").strip()
+            if not param:
+                continue
+            location = str(obj.get("location") or "query")
+            method = "GET" if location == "query" else "POST"
+            ep = by_key.get((method, normalized_target)) or by_key.get(("GET", normalized_target))
+            if ep is None:
+                ep = _add_endpoint(base_url, method)
+            _add_param(ep, param, location, str(obj.get("evidence") or "")[:400])
+
+    return counts
 
 
 def _bind_proof_artifacts(
@@ -547,15 +800,75 @@ def _persist_action_findings(
         return 0
 
 
-def run_open_intents(db, job: ScanJob, *, limit: int = MAX_INTENTS_PER_SWEEP, execution_context: str = "external") -> list[dict[str, Any]]:
-    """Consome até ``limit`` intents da fronteira do scan."""
-    outcomes: list[dict[str, Any]] = []
+def run_open_intents(
+    db,
+    job: ScanJob,
+    *,
+    limit: int | None = None,
+    execution_context: str = "external",
+    max_workers: int | None = None,
+) -> list[dict[str, Any]]:
+    """Consome até ``limit`` intents da fronteira do scan.
+
+    Throughput do loop: os claims são feitos em CAS na sessão do tick e
+    commitados ANTES do despacho; a execução roda em threads com sessão
+    própria (``exploration_parallel_executions``), porque o trabalho é
+    I/O-bound — o poll HTTP ao kali-runner, que já serializa de verdade nas
+    lanes fast/slow. Sem o commit intermediário, a sessão do tick seguraria
+    ``state=running`` não commitado e sobrescreveria o terminal gravado pela
+    thread no commit final.
+    """
+    from app.core.config import settings
+
+    if limit is None:
+        limit = int(settings.exploration_drain_limit or MAX_INTENTS_PER_SWEEP)
+    if max_workers is None:
+        max_workers = max(1, int(settings.exploration_parallel_executions or 1))
+
+    claimed: list[ScanIntent] = []
     for _ in range(int(limit)):
         intent = claim_next_intent(db, int(job.id))
         if not intent:
             break
-        outcomes.append(execute_intent(db, job, intent, execution_context=execution_context))
-    return outcomes
+        claimed.append(intent)
+    if not claimed:
+        return []
+
+    if max_workers <= 1 or len(claimed) <= 1:
+        return [
+            execute_intent(db, job, intent, execution_context=execution_context)
+            for intent in claimed
+        ]
+    claimed_ids = [int(intent.id) for intent in claimed]
+
+    # Publica os claims (open→running) antes das threads lerem as linhas.
+    db.commit()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.db.session import SessionLocal
+
+    scan_id = int(job.id)
+
+    def _run_claimed(intent_id: int) -> dict[str, Any]:
+        thread_db = SessionLocal()
+        try:
+            thread_job = thread_db.get(ScanJob, scan_id)
+            thread_intent = thread_db.get(ScanIntent, intent_id)
+            if thread_job is None or thread_intent is None:
+                return {"intent_id": intent_id, "terminal": "blocked", "reason": "row_gone"}
+            outcome = execute_intent(thread_db, thread_job, thread_intent, execution_context=execution_context)
+            thread_db.commit()
+            return outcome
+        except Exception:  # noqa: BLE001 — uma thread falha sem derrubar o dreno
+            thread_db.rollback()
+            logger.exception("exploration executor: thread do intent %s falhou", intent_id)
+            return {"intent_id": intent_id, "terminal": "blocked", "reason": "executor_thread_error"}
+        finally:
+            thread_db.close()
+
+    with ThreadPoolExecutor(max_workers=int(max_workers), thread_name_prefix="exploration-exec") as pool:
+        return list(pool.map(_run_claimed, claimed_ids))
 
 
 def sweep_zombie_intents(db, scan_job_id: int, *, max_age_minutes: int = 30) -> list[int]:

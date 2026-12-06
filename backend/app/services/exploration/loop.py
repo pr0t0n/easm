@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 
 ACTIVE_SCAN_STATUSES = {"running", "in_progress", "queued", "processing"}
 STALL_ROUND_LIMIT = 3
-EXECUTION_DRAIN_LIMIT = 2
 EXPLORATION_ENGINE = "exploration"
 
 
@@ -247,7 +246,10 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         mark_triggers_processed(db, triggers)
 
     swept = sweep_zombie_intents(db, int(job.id))
-    outcomes = run_open_intents(db, job, limit=EXECUTION_DRAIN_LIMIT)
+    # Dreno configurável (settings.exploration_drain_limit / _parallel_executions):
+    # o executor claimeia em CAS, commita e executa em threads com sessão
+    # própria — a fronteira não fica mais atrás de um único intent lento.
+    outcomes = run_open_intents(db, job)
 
     facts_after = last_fact_at(db, int(job.id))
     had_new_fact = facts_after is not None and facts_after != facts_before

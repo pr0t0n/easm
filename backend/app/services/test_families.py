@@ -1684,6 +1684,47 @@ TEST_FAMILIES: list[dict[str, Any]] = [
         "target_techniques": 7,
         "worker_groups": ["weaponization", "actions_on_objectives", "reporting"],
     },
+    # ── Defesa de borda ──────────────────────────────────────────────────────
+    {
+        "id": "waf_bypass",
+        "label": "WAF / Filtro — Bypass e Medição de Defesa",
+        "kind": "vuln_test",
+        "aliases": ["waf", "waf bypass", "web application firewall", "mod_security",
+                    "cloudflare", "filter bypass", "defense evasion", "blocked by waf"],
+        "legacy_family_ids": [],
+        "legacy_skill_ids": [],
+        "api_skill_ids": [],
+        "catalog_skill_ids": [],
+        "primary_phases": ["P14"],
+        "phases": ["P14", "P16"],
+        "tools": {"required": ["waf-bypass-probe"], "optional": ["wafw00f", "nuclei-headers", "variant-replay-probe"]},
+        "probe": None,
+        "verification": {
+            "signal": "Variante de payload/camada HTTP passa com status normal onde o baseline foi barrado (403/406), com request/response registrados.",
+            "confirming_tools": ["waf-bypass-probe"],
+            "method": "Contraste baseline-barrado vs variante-aceita com marcador canário inócuo — sem exploração real.",
+        },
+        "pack": {
+            "payloads": ["<script>alert(9337)</script> (canário com marcador numérico)"],
+            "manual_techniques": [
+                "encoding/case/comments/whitespace/concat no payload (payload_variants)",
+                "truques de camada HTTP: X-Original-URL, X-Rewrite-URL, method override, path obfuscation",
+                "medir o controle mesmo sem bypass: quantas técnicas o filtro segura é dado de defesa",
+            ],
+            "validators": [
+                {"stage": 1, "tool": "waf-bypass-probe", "profile": "waf_bypass_probe", "note": "detecção de bloqueio + replay de variantes"},
+                {"stage": 2, "tool": "variant-replay-probe", "profile": "variant_replay_probe", "note": "confirmação por reflexão de marcador"},
+            ],
+            "evidence_bar": {
+                "strong": ["variante/truque passa com status normal e marcador refletido onde o baseline foi barrado"],
+                "weak": ["delta de status sem reflexão de marcador"],
+                "policy": "waf_bypass: prova é o contraste baseline-barrado vs variante-aceita; sem filtro = refuted",
+            },
+            "platform_complete": True,
+        },
+        "target_techniques": 5,
+        "worker_groups": ["delivery", "exploitation", "reporting"],
+    },
     # ── Discovery auxiliar ───────────────────────────────────────────────────
     {
         "id": "fuzzing",

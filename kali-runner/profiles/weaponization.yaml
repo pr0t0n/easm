@@ -347,3 +347,26 @@ nuclei_spoofing:
         "-rate-limit", "25"]
   timeout: 180
   parser: jsonl
+
+
+# ── Exploration probes (grafo ARTEX-style) — bypass e variantes ──────────────
+
+waf_bypass_probe:
+  tool: waf-bypass-probe
+  category: vuln
+  phase: EXPLOITATION_VALIDATION
+  description: "Prova de bypass de WAF/filtro por replay de variantes (skill waf-bypass estilo ARTEX): baseline com payload-marcador inofensivo; se bloqueado, replaya com variantes de transformação (encoding/case/comments/concat/quote) e truques de camada HTTP (X-Original-URL, method override, obfuscação de path). BYPASS = variante passa onde o baseline foi barrado — mede até onde a defesa segura, sem payload destrutivo."
+  cmd: ["python3", "/app/profiles/waf_bypass_probe.py", "{target}"]
+  timeout: 180
+  allowed_return_codes: [0]
+  parser: raw
+
+variant_replay_probe:
+  tool: variant-replay-probe
+  category: vuln
+  phase: EXPLOITATION_VALIDATION
+  description: "Attack-variants genérico (skill attack-variants estilo ARTEX): gera variantes da semente de payload e replaya contra o parâmetro, medindo status + reflexão do marcador por variante. Músculo de bypass de filtro para qualquer família (xss/sqli/ssti/waf_bypass). Args posicionais: PARAM, SEED, FAMILY."
+  cmd: ["python3", "/app/profiles/variant_replay_probe.py", "{target}"]
+  timeout: 240
+  allowed_return_codes: [0]
+  parser: raw

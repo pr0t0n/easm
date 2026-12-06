@@ -147,6 +147,36 @@ def _families_from_findings(findings: list[Finding]) -> dict[str, dict[str, Any]
     return matches
 
 
+def _families_from_control_facts(db, scan_job_id: int) -> dict[str, dict[str, Any]]:
+    """Facts de controle (``[controle] waf/block_or_filter``) materializam o
+    goal de ``waf_bypass``: controle observado no fio é alvo legítimo de
+    medição de defesa — a família mapeia até onde o filtro vai e prova bypass.
+    """
+    matches: dict[str, dict[str, Any]] = {}
+    facts = (
+        db.query(ScanFact)
+        .filter(ScanFact.scan_job_id == int(scan_job_id))
+        .all()
+    )
+    for fact in facts:
+        summary = str(fact.summary or "")
+        if not summary.startswith("[controle]"):
+            continue
+        control = summary.split(":", 1)[0].replace("[controle]", "").strip().lower()
+        if control not in {"waf", "block_or_filter"}:
+            continue
+        bucket = matches.setdefault("waf_bypass", {"urls": [], "reasons": set()})
+        bucket["reasons"].add(f"controle observado: {summary[:100]}")
+        url = ""
+        if getattr(fact, "intent_id", None):
+            intent = db.query(ScanIntent).filter(ScanIntent.id == int(fact.intent_id)).first()
+            if intent is not None:
+                url = str(dict(intent.surface or {}).get("url") or "")[:400]
+        if url and len(bucket["urls"]) < 10 and url not in bucket["urls"]:
+            bucket["urls"].append(url)
+    return matches
+
+
 def _families_for_surface(endpoints: list[OffensiveEndpoint], params_by_endpoint: dict[int, list[OffensiveParameter]]) -> dict[str, dict[str, Any]]:
     """Regra mecânica superfície → famílias, com as evidências (urls) usadas."""
     matches: dict[str, dict[str, Any]] = {}
@@ -216,6 +246,12 @@ def materialize_family_goals(db, job) -> list[ScanGoal]:
         .all()
     )
     for family_id, info in _families_from_findings(findings).items():
+        bucket = matches.setdefault(family_id, {"urls": [], "reasons": set()})
+        for url in info["urls"]:
+            if len(bucket["urls"]) < 10 and url not in bucket["urls"]:
+                bucket["urls"].append(url)
+        bucket["reasons"].update(info["reasons"])
+    for family_id, info in _families_from_control_facts(db, int(job.id)).items():
         bucket = matches.setdefault(family_id, {"urls": [], "reasons": set()})
         for url in info["urls"]:
             if len(bucket["urls"]) < 10 and url not in bucket["urls"]:

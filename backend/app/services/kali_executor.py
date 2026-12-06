@@ -319,6 +319,12 @@ TOOL_TO_PROFILE: dict[str, str] = {
     "xss-verification-probe": "xss_verification_probe",  # confirmacao real de XSS via browser CDP
     "dom-xss-probe": "dom_xss_probe",  # DOM XSS source->sink dirigido no browser (hash/search/postMessage/referrer)
     "finding-disclosure-probe": "finding_disclosure_probe",  # submissao generica de finding via contato/feedback
+    # Exploration probes (grafo ARTEX-style): harvest de JS/params e bypass
+    "js-harvest-probe": "js_harvest_probe",  # chunks webpack/Vite + API paths + params por janela ancora
+    "runtime-harvest-probe": "runtime_harvest_probe",  # stubs L1/L2/L3 via CDP: UI sem credencial, XHRs reais
+    "param-infer-probe": "param_infer_probe",  # params obrigatorios via mensagens de erro 400/422
+    "waf-bypass-probe": "waf_bypass_probe",  # prova de bypass de WAF por replay de variantes
+    "variant-replay-probe": "variant_replay_probe",  # attack-variants: replay de variantes com medida de reflexao
     "wapiti": "wapiti_scan",
     "wpscan": "wpscan_basic",
     "interactsh-client": "interactsh_oob",

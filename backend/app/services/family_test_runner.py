@@ -113,11 +113,75 @@ def parse_sqlmap_tables(stdout: str) -> list[dict[str, Any]]:
     ][:_MAX_PROOFS]
 
 
+def _last_json_object(stdout: str) -> dict[str, Any]:
+    """Último objeto JSON de uma linha do stdout (probes emitem 1 JSON final)."""
+    for raw in reversed(str(stdout or "").splitlines()):
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return {}
+
+
+def parse_waf_bypass_json(stdout: str) -> list[dict[str, Any]]:
+    """JSON final do waf-bypass-probe: cada técnica que passou onde o
+    baseline foi barrado é prova de bypass de filtro (WAF/IPS)."""
+    obj = _last_json_object(stdout)
+    if not obj or not obj.get("bypassed"):
+        return []
+    proofs: list[dict[str, Any]] = []
+    for bypass in list(obj.get("bypasses") or [])[:_MAX_PROOFS]:
+        technique = str(bypass.get("technique") or "unknown")[:80]
+        status = bypass.get("status")
+        proofs.append(
+            {
+                "template": f"waf-bypass:{technique}",
+                "matched_at": f"{technique} status={status}",
+                "severity": "high",
+                "name": "WAF bypass confirmado",
+            }
+        )
+    return proofs
+
+
+def parse_variant_replay_json(stdout: str) -> list[dict[str, Any]]:
+    """JSON final do variant-replay-probe: variante refletida com status
+    não-bloqueado prova que a transformação atravessa o filtro."""
+    obj = _last_json_object(stdout)
+    results = list(obj.get("results") or [])
+    proofs: list[dict[str, Any]] = []
+    for item in results:
+        if not item.get("reflected"):
+            continue
+        status = int(item.get("status") or 0)
+        if status in {403, 406, 419, 429, 501}:
+            continue
+        technique = str(item.get("technique") or "unknown")[:80]
+        proofs.append(
+            {
+                "template": f"variant-reflect:{technique}",
+                "matched_at": f"{technique} status={status}",
+                "severity": "medium",
+                "name": "Variante de payload refletida",
+            }
+        )
+        if len(proofs) >= _MAX_PROOFS:
+            break
+    return proofs
+
+
 PARSERS = {
     "nuclei_jsonl": parse_nuclei_jsonl,
     "dalfox_poc": parse_dalfox_poc,
     "oob_callback": parse_oob_callback,
     "sqlmap_tables": parse_sqlmap_tables,
+    "waf_bypass_json": parse_waf_bypass_json,
+    "variant_replay_json": parse_variant_replay_json,
 }
 
 
@@ -132,6 +196,10 @@ def parser_name_for_tool(tool: str) -> str:
         return "sqlmap_tables"
     if name == "interactsh-client":
         return "oob_callback"
+    if name == "waf-bypass-probe":
+        return "waf_bypass_json"
+    if name == "variant-replay-probe":
+        return "variant_replay_json"
     return ""
 
 

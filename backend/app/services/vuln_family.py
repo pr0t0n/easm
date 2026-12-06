@@ -58,6 +58,7 @@ FAMILY_LABELS: dict[str, str] = {
     "prompt_injection": "Prompt Injection (LLM)",
     "web_cache": "Web Cache Poisoning / Deception",
     "ssti": "Server-Side Template Injection (SSTI)",
+    "waf_bypass": "WAF / Filtro — Bypass e Medição de Defesa",
     "outros": "Outros",
 }
 
@@ -108,6 +109,9 @@ _KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
     # inequívocos de negação de serviço.
     (("denial of service", "uncontrolled resource", "resource exhaustion",
       "ddos", "slowloris", "amplification", "dos attack"), "dos"),
+    (("waf bypass", "web application firewall", "blocked by waf", "waf block",
+      "mod_security", "modsecurity", "filter bypass", "waf evasion", "defense evasion",
+      "waf"), "waf_bypass"),
     (("misconfig", "default config", "exposed panel", "exposed dashboard"), "misconfiguration"),
 ]
 
@@ -142,6 +146,7 @@ _TOOL_HINTS: dict[str, str] = {
     "smuggling_probe": "http_request_smuggling",
     "prompt-injection-probe": "prompt_injection",
     "interactsh-client": "ssrf", "xss-verification-probe": "xss",
+    "waf-bypass-probe": "waf_bypass", "variant-replay-probe": "waf_bypass",
 }
 
 
@@ -257,6 +262,7 @@ FAMILY_DESCRIPTIONS: dict[str, str] = {
     "prompt_injection": "Prompt Injection (LLM): instruções injetadas desviam o comportamento de features de IA. Impacto: vazamento de system prompt, ações não previstas pelo fluxo.",
     "web_cache": "Web Cache Poisoning/Deception: entrada unkeyed envenena resposta cacheada servida a outros usuários. Impacto: XSS/redirect em massa via CDN.",
     "ssti": "Server-Side Template Injection: entrada avaliada pelo motor de templates. Impacto: execução de código no servidor (família RCE).",
+    "waf_bypass": "WAF / Filtro — Bypass e Medição de Defesa: o filtro de borda (WAF/IPS) bloqueia o payload baseline, mas variantes de encoding/case/comentário ou truques de camada HTTP (X-Original-URL, method override, path obfuscation) atravessam o controle. Ataque: o atacante mede o filtro com replay de variantes até achar a transformação que o filtro não cobre. Impacto: o controle de defesa em profundidade é ineficaz — a vulnerabilidade que o WAF escondia volta a ser explorável.",
 }
 
 
