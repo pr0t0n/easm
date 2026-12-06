@@ -133,6 +133,64 @@ def _emit_session_bootstrap(db, job: ScanJob, planner_round: int) -> list:
     return admitted
 
 
+HARVEST_PROBE_TOOLS = ("js-harvest-probe", "runtime-harvest-probe")
+
+
+def _emit_harvest_bootstrap(db, job: ScanJob, planner_round: int) -> list:
+    """Elo de orquestração estilo ARTEX (recon → JS/API mining → vuln).
+
+    Após o recon bootstrap gerar superfície, o harvest de bundles JS
+    (js-api-mining do ARTEX) e o harvest de runtime (XHRs reais da SPA)
+    rodam MECANICAMENTE — é enablement de superfície, não teste fabricado.
+    Sem este elo, o planner LLM pequeno mira só nos endpoints do crawl e as
+    rotas de API (onde moram sqli/nosql/idor reais) nunca entram no mapa.
+
+    Idempotente: qualquer intent de harvest já emitido encerra o bootstrap.
+    """
+    from app.models.models import OffensiveEndpoint, ScanIntent
+
+    has_surface = (
+        db.query(OffensiveEndpoint)
+        .filter(OffensiveEndpoint.scan_job_id == int(job.id))
+        .count()
+    )
+    if not has_surface:
+        return []
+    intents = (
+        db.query(ScanIntent)
+        .filter(ScanIntent.scan_job_id == int(job.id))
+        .all()
+    )
+    for existing in intents:
+        metadata = dict(existing.intent_metadata or {})
+        action = dict(metadata.get("action") or {})
+        if str(metadata.get("type") or "") == "harvest_bootstrap" or str(action.get("tool") or "") in HARVEST_PROBE_TOOLS:
+            return []
+    base_url = str(job.target_query or "").strip()
+    if not base_url.startswith(("http://", "https://")):
+        base_url = f"http://{base_url}"
+    admitted, _ = admit_intents(
+        db,
+        int(job.id),
+        [
+            {
+                "summary": (
+                    f"harvest de superfície ({tool}) em {base_url}: minerar bundles JS/XHRs "
+                    "para mapear a API real que o crawl não vê"
+                ),
+                "surface": {"url": base_url, "method": "GET"},
+                "action": {"tool": tool, "target": base_url, "args": []},
+                "mechanism": tool,
+                "metadata": {"type": "harvest_bootstrap"},
+            }
+            for tool in HARVEST_PROBE_TOOLS
+        ],
+        owner="exploration-bootstrap",
+        planner_round=planner_round,
+    )
+    return admitted
+
+
 def _finalize_if_settled(db, job: ScanJob, *, stall_rounds: int) -> dict[str, Any]:
     """Encerra o scan quando o grafo assenta — nunca finge progresso.
 
@@ -236,9 +294,11 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
 
     bootstrap: list = []
     session_bootstrap: list = []
+    harvest_bootstrap: list = []
     if is_exploration_mode(job):
         bootstrap = _emit_recon_bootstrap(db, job, planner_round=0)
         session_bootstrap = _emit_session_bootstrap(db, job, planner_round=0)
+        harvest_bootstrap = _emit_harvest_bootstrap(db, job, planner_round=0)
 
     triggers = pending_triggers(db, int(job.id))
     round_result = run_planner_round(db, job, triggers=triggers or None)
@@ -267,6 +327,7 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         "zombies_swept": len(swept),
         "bootstrap_emitted": len(bootstrap),
         "session_bootstrap_emitted": len(session_bootstrap),
+        "harvest_bootstrap_emitted": len(harvest_bootstrap),
         **stall,
         **settled,
     }

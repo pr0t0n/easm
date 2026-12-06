@@ -1376,3 +1376,52 @@ def test_situational_expoe_taxonomia_das_familias_com_goal_aberto():
     assert taxonomia[0]["family"] == "xss"
     assert any(t.startswith("WSTG-INJT-01") for t in taxonomia[0]["wstg_tests"])
     assert any(c.startswith("CWE-79") for c in taxonomia[0]["cwe"])
+
+
+# ── harvest bootstrap (loop) ────────────────────────────────────────────────
+
+def _endpoint(**kw):
+    base = dict(
+        id=1, scan_job_id=1, url="http://t/", normalized_url="http://t/",
+        method="GET", status_code=200, content_type="text/html",
+        source_tool="exploration-recon", discovered_from="http://t/",
+        confidence=70, tags=[], created_at=datetime.now(), updated_at=datetime.now(),
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_harvest_bootstrap_sem_superficie_nao_emite():
+    from app.models.models import OffensiveEndpoint
+    from app.services.exploration import loop as expl_loop
+
+    db = FakeDb({OffensiveEndpoint: [], ScanIntent: []})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    assert expl_loop._emit_harvest_bootstrap(db, job, planner_round=0) == []
+
+
+def test_harvest_bootstrap_emite_probes_apos_recon():
+    from app.models.models import OffensiveEndpoint
+    from app.services.exploration import loop as expl_loop
+
+    db = FakeDb({OffensiveEndpoint: [_endpoint()], ScanIntent: []})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    admitted = expl_loop._emit_harvest_bootstrap(db, job, planner_round=0)
+    tools = sorted(
+        str(dict(i.intent_metadata or {}).get("action", {}).get("tool"))
+        for i in admitted
+    )
+    assert tools == ["js-harvest-probe", "runtime-harvest-probe"]
+    assert all(i.state == "open" for i in admitted)
+
+
+def test_harvest_bootstrap_idempotente_com_intent_existente():
+    from app.models.models import OffensiveEndpoint
+    from app.services.exploration import loop as expl_loop
+
+    existing = _intent(
+        intent_metadata={"type": "kali_action", "action": {"tool": "js-harvest-probe", "target": "http://t", "args": []}},
+    )
+    db = FakeDb({OffensiveEndpoint: [_endpoint()], ScanIntent: [existing]})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    assert expl_loop._emit_harvest_bootstrap(db, job, planner_round=0) == []
