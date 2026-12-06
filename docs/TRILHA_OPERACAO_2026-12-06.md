@@ -193,6 +193,30 @@ status final: `completed_with_gaps — superfície esgotada sem prova adicional`
 **0 findings** — resultado honesto: a superfície parametrizada visível
 (`/redirect?to=`) foi exercitada com nuclei/sqlmap/dalfox e nada provou.
 
+### 4.4 Scan #16 — validação do elo ARTEX mecânico (harvest)
+
+Após a correção `_emit_harvest_bootstrap` (loop.py), novo scan no Juice Shop:
+
+- **js-harvest-probe** (1s): 17 endpoints minerados dos bundles Angular
+  (`/api/Challenges`, `/api/Feedbacks`, …) + 2 parâmetros + 7 assets externos
+  (`googleapis.com/oauth2/userinfo`, fonts, etc. — com fact `[asset_externo]`
+  de auditoria e expansão de escopo em código).
+- **runtime-harvest-probe** (48s): 8 endpoints via XHRs reais capturados no
+  browser headless (rotas visitadas: `/#/login`, …).
+- **self-register-probe**: conta descartável criada e **sessão autenticada
+  estabelecida** via `/rest/user/login`; sinal JWT RS256 capturado (família
+  jwt_oauth sugerida pelo cheiro).
+- Superfície total: **40 endpoints** (recon 15 + js-harvest 17 + runtime 8)
+  vs 15 do scan #15 — o mapa da API real entrou no grafo.
+- O planner passou a mirar `/rest/products/search?q=` (endpoint clássico de
+  sqli do Juice Shop) — invisível no scan #15.
+
+Desfecho: `completed_with_gaps` após 12 rodadas, 0 findings. A LLM 7b repetiu
+`nuclei-sqli` em `/rest/products/search?q=` 3× e foi morta por `loop_detected`
+sem escalar para sqlmap na superfície nova (a escalada mecânica DEPTH_CHAIN só
+dispara com prova). O elo de orquestração ARTEX está de pé; a limitação que
+resta é a capacidade do modelo local de variar/escalar frentes.
+
 ---
 
 ## 5. Falhas encontradas no teste e correções aplicadas
@@ -211,9 +235,10 @@ Limitações honestas observadas:
   melhoraria a variedade de frentes.
 - Os probes de discovery (js-harvest/runtime-harvest) **não foram escolhidos**
   pela LLM neste scan — o que deixou o mapa da API Angular do Juice Shop
-  superficial (15 endpoints do recon vs as dezenas de rotas `/rest/*` reais).
-  É o elo que mais destravaria profundidade (as rotas de API são onde moram
-  sqli/nosql reais do Juice Shop).
+  superficial. **Corrigido**: `_emit_harvest_bootstrap` emite os dois probes
+  mecanicamente após o recon (commit dd64322) — validado no scan #16, que
+  dobrou a superfície (40 endpoints) e autenticou a sessão. A limitação que
+  resta é a LLM local repetir frentes (loop_detected segura) sem escalar.
 - `scriptkiddo_ollama` (container na rede) existe, mas o backend usa
   `OLLAMA_BASE_URL=http://host.docker.internal:11435` (Ollama do host). Funciona,
   mas é dependência do host — atenção em deploy.
@@ -227,7 +252,7 @@ Limitações honestas observadas:
 | Piso duro de fronteira (HasActiveIntent) | `_round_instruction` medido em código | ✅ |
 | Anti-dup/anti-loop mecânico | admission `loop_detected` (assinatura ≥3) | ✅ matou repetições reais |
 | Profundidade de refutação (N mecanismos) | `prove_goal` — goals 95–97 refutados | ✅ |
-| js-api-mining / hae (harvest de JS) | js-harvest-probe / runtime-harvest-probe | ⚠ implementado, não escolhido pela LLM no teste |
+| js-api-mining / hae (harvest de JS) | js-harvest-probe / runtime-harvest-probe + **harvest bootstrap mecânico** (loop.py) | ✅ validado no scan #16 (17+8 endpoints novos) |
 | attack-variants | variant-replay-probe + payload_variants | ✅ no catálogo do planner |
 | waf-bypass | waf_bypass_probe + família + goal materializado de fact `[controle]` | ✅ materializado do sinal real |
 | knowledge packs attack/cwe/wstg | `backend/app/knowledge/data/*` + security_taxonomy | ✅ no situational + enriquecimento de findings |
