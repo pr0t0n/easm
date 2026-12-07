@@ -153,7 +153,18 @@ PIVOT_FAMILY_TOOL: dict[str, str] = {
     "exposure": "nuclei-exposure",
     "misconfiguration": "nuclei-misconfiguration",
     "jwt_oauth": "nuclei-jwt",
+    "idor": "nuclei-idor",
+    "bola_bfla": "nuclei-idor",
+    "broken_access_control": "nuclei-idor",
+    "csrf": "nuclei-csrf",
+    "auth_bypass": "nuclei-auth",
 }
+
+# Janela de "fome" da família: se nenhum intent da família foi emitido nas
+# últimas FAMILY_HUNGER_WINDOW rodadas do planner, a família está faminta —
+# o LLM pequeno gira nas mesmas famílias (sqli/xss) e as demais morrem sem
+# cobertura. O pivot cobre o piso; o LLM continua decidindo profundidade.
+FAMILY_HUNGER_WINDOW = 3
 
 _PIVOT_STATIC_EXT = (".css", ".js", ".png", ".gif", ".ico", ".jpg", ".jpeg", ".svg", ".woff", ".woff2", ".map")
 
@@ -221,6 +232,22 @@ def _pivot_surface_for_family(db, scan_job_id: int, family_id: str) -> tuple[dic
     return None
 
 
+def _family_hungry(db, scan_job_id: int, family_id: str, current_round: int) -> bool:
+    """Família faminta: nenhum intent dela emitido nas últimas rodadas."""
+    from app.models.models import ScanIntent
+
+    rows = (
+        db.query(ScanIntent)
+        .filter(ScanIntent.scan_job_id == int(scan_job_id))
+        .all()
+    )
+    family_rows = [r for r in rows if str(getattr(r, "family_id", "") or "") == family_id]
+    if not family_rows:
+        return True
+    latest = max(int(getattr(r, "planner_round", 0) or 0) for r in family_rows)
+    return latest < max(0, int(current_round) - FAMILY_HUNGER_WINDOW)
+
+
 def _emit_pivot_intents(db, job: ScanJob, planner_round: int, *, max_pivots: int = 2) -> list:
     """Stall persistente ⇒ pivota mecanicamente para superfícies não cobertas.
 
@@ -244,6 +271,8 @@ def _emit_pivot_intents(db, job: ScanJob, planner_round: int, *, max_pivots: int
         family_id = str(getattr(goal, "vuln_class", "") or "")
         tool = PIVOT_FAMILY_TOOL.get(family_id)
         if not tool:
+            continue
+        if not _family_hungry(db, int(job.id), family_id, planner_round):
             continue
         picked = _pivot_surface_for_family(db, int(job.id), family_id)
         if not picked:
@@ -450,7 +479,10 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     stall = _detect_stall(db, job, had_new_fact=had_new_fact)
 
     pivots: list = []
-    if is_exploration_mode(job) and stall.get("pivot_forced"):
+    if is_exploration_mode(job):
+        # Pivot por fome de família: roda todo tick — o gate é a janela de
+        # rodadas sem intent da família (FAMILY_HUNGER_WINDOW), não o stall
+        # de facts (a LLM girando em sqli/xss gera facts e nunca "estalla").
         pivots = _emit_pivot_intents(
             db, job, planner_round=int(round_result.get("round") or 0)
         )

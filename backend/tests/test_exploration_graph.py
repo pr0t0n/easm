@@ -1503,7 +1503,7 @@ def test_pivot_mecanico_cobre_superficie_parametrizada_nao_testada():
         ScanGoal: [goal],
     })
     job = SimpleNamespace(id=1, target_query="http://t", state_data={})
-    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=3)
+    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=10)
     assert len(admitted) == 1
     action = dict(admitted[0].intent_metadata or {}).get("action", {})
     assert action.get("tool") == "nuclei-sqli"
@@ -1569,3 +1569,45 @@ def test_parse_sqlmap_vulnerable_sem_prova_retorna_vazio():
     from app.services.family_test_runner import PARSERS
 
     assert PARSERS["sqlmap_vulnerable"]("[INFO] testing connection to the target URL\n[*] ending") == []
+
+
+def test_pivot_familia_faminta_dispara_sem_stall():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep = _endpoint(id=2, url="http://t/rest/products/search", normalized_url="http://t/rest/products/search")
+    param = SimpleNamespace(id=1, scan_job_id=1, endpoint_id=2, name="q", location="query", sample_value="", source_tool="x")
+    # família sqli trabalhada na rodada 10 (recente); idor nunca trabalhada
+    sqli_recent = _intent(
+        id=5, state="done", family_id="sqli", planner_round=10,
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/rest/products/search?q=1", "args": []}},
+    )
+    goals = [_goal(id=7, status="open", vuln_class="sqli"), _goal(id=8, status="open", vuln_class="idor")]
+    db = FakeDb({
+        OffensiveEndpoint: [ep], OffensiveParameter: [param],
+        ScanIntent: [sqli_recent], ScanGoal: goals,
+    })
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=11)
+    # sqli trabalhada na rodada 10 (janela 3) => sem pivot; idor faminta => pivot
+    assert len(admitted) == 1
+    assert admitted[0].family_id == "idor"
+    assert dict(admitted[0].intent_metadata or {}).get("action", {}).get("tool") == "nuclei-idor"
+
+
+def test_pivot_familia_com_intent_antigo_volta_a_ficar_faminta():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep = _endpoint(id=2, url="http://t/rest/products/search", normalized_url="http://t/rest/products/search")
+    param = SimpleNamespace(id=1, scan_job_id=1, endpoint_id=2, name="q", location="query", sample_value="", source_tool="x")
+    old = _intent(
+        id=5, state="done", family_id="sqli", planner_round=2,
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/redirect?to=x", "args": []}},
+    )
+    goal = _goal(id=7, status="open", vuln_class="sqli")
+    db = FakeDb({OffensiveEndpoint: [ep], OffensiveParameter: [param], ScanIntent: [old], ScanGoal: [goal]})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=10)
+    assert len(admitted) == 1
+    assert dict(admitted[0].intent_metadata or {}).get("action", {}).get("target") == "http://t/rest/products/search?q=1"
