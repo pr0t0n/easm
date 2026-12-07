@@ -1425,3 +1425,59 @@ def test_harvest_bootstrap_idempotente_com_intent_existente():
     db = FakeDb({OffensiveEndpoint: [_endpoint()], ScanIntent: [existing]})
     job = SimpleNamespace(id=1, target_query="http://t", state_data={})
     assert expl_loop._emit_harvest_bootstrap(db, job, planner_round=0) == []
+
+
+def test_escalada_pos_negativo_nuclei_sqli_vai_para_sqlmap(monkeypatch):
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": f"{tool} {target}",
+            "stdout": "no issues found", "duration_seconds": 5.0,
+        },
+    )
+    intent = _intent(
+        state="running",
+        family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/rest/products/search?q=x", "args": []}},
+    )
+    db = FakeDb()
+    job = SimpleNamespace(id=1)
+    out = executor.execute_intent(db, job, intent)
+    assert out["terminal"] == "done"
+    escalated = [
+        o for o in db.added
+        if isinstance(o, ScanIntent)
+        and str(dict(o.intent_metadata or {}).get("action", {}).get("tool")) == "sqlmap"
+    ]
+    assert escalated, "negativo parametrizado deveria emitir escalada sqlmap"
+    assert escalated[0].state == "open"
+
+
+def test_escalada_pos_negativo_nao_dispara_sem_parametro(monkeypatch):
+    import app.services.kali_executor as kx
+
+    monkeypatch.setattr(
+        kx, "execute_via_kali",
+        lambda tool, target, **kwargs: {
+            "status": "executed", "command": f"{tool} {target}",
+            "stdout": "no issues found", "duration_seconds": 5.0,
+        },
+    )
+    intent = _intent(
+        state="running",
+        family_id="sqli",
+        surface={"url": "http://t/pagina", "method": "GET"},
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/pagina", "args": []}},
+    )
+    db = FakeDb()
+    job = SimpleNamespace(id=1)
+    out = executor.execute_intent(db, job, intent)
+    assert out["terminal"] == "done"
+    escalated = [
+        o for o in db.added
+        if isinstance(o, ScanIntent)
+        and str(dict(o.intent_metadata or {}).get("action", {}).get("tool")) == "sqlmap"
+    ]
+    assert escalated == []

@@ -50,6 +50,17 @@ DEPTH_CHAIN: dict[str, str] = {
     "nuclei-ssti": "interactsh-client",
 }
 
+# Escalada pós-NEGATIVO: o primeiro elo (probe leve → ferramenta de prova)
+# não pode depender do LLM pequeno escolher escalar — ele repete o probe até
+# o loop_detected. Quando o probe termina sem prova numa superfície
+# PARAMETRIZADA, o próximo degrau é emitido mecanicamente UMA vez (a admissão
+# dedup por assinatura garante o teto). O segundo degrau (exfiltração/
+# verificação: schema-enum, browser-xss) continua proof-gated no DEPTH_CHAIN.
+ESCALATE_ON_NEGATIVE: dict[str, str] = {
+    "nuclei-sqli": "sqlmap",
+    "nuclei-xss": "dalfox",
+}
+
 # Probes de discovery estilo ARTEX: o resultado deles É inventário (endpoints/
 # parâmetros), não finding — o executor faz merge no mapa ofensivo e o intent
 # nunca é marcado como "probe sem prova" por não gerar proof.
@@ -258,6 +269,33 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
             planner_round=getattr(intent, "planner_round", None),
         )
 
+    # Escalada pós-negativo: probe leve sem prova em superfície parametrizada
+    # destrava o primeiro degrau de prova (sqlmap/dalfox) — mecânico, porque o
+    # LLM pequeno tende a repetir o probe leve até o loop_detected em vez de
+    # escalar. A admissão (dedup por assinatura+tool) garante que roda 1x.
+    escalate = result.get("escalate") if isinstance(result.get("escalate"), dict) else None
+    if escalate and terminal == "done" and not _has_proof(result):
+        from app.services.exploration.admission import admit_intents
+
+        admit_intents(
+            db,
+            int(job.id),
+            [{
+                "summary": (
+                    f"escalar prova: {escalate['tool']} em {str(escalate['target'])[:120]} "
+                    f"(probe {escalate.get('confirmed_by')} sem prova em superfície parametrizada)"
+                ),
+                "family_id": family_id or None,
+                "goal_id": getattr(intent, "goal_id", None),
+                "surface": dict(intent.surface or {}),
+                "action": {"tool": escalate["tool"], "target": escalate["target"], "args": []},
+                "mechanism": escalate["tool"],
+                "depends_on_fact_ids": [int(fact.id)],
+            }],
+            owner="exploration-depth",
+            planner_round=getattr(intent, "planner_round", None),
+        )
+
     # Sessão autenticada estabelecida: fact de habilitação + recon pós-login
     # encadeado (a superfície autenticada é território novo para o grafo).
     if result.get("session_established") and terminal == "done":
@@ -406,6 +444,16 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
     if proofs and next_tool:
         chain = {"tool": next_tool, "target": target, "confirmed_by": tool}
 
+    # Escalada pós-negativo (ESCALATE_ON_NEGATIVE): probe leve sem prova em
+    # superfície parametrizada ⇒ próximo degrau mecânico (sqlmap/dalfox).
+    escalate = None
+    neg_next = ESCALATE_ON_NEGATIVE.get(tool)
+    if not proofs and status == "executed" and neg_next:
+        surface = dict(intent.surface or {})
+        has_param = bool(surface.get("param")) or "?" in str(target)
+        if has_param:
+            escalate = {"tool": neg_next, "target": target, "confirmed_by": f"{tool} (negativo)"}
+
     # Identidade descartável: o self-register-probe retorna JSON com a conta
     # criada + token/cookie de login — capturar aqui habilita TODO o resto do
     # grafo a rodar autenticado (e destrava o recon pós-login).
@@ -438,6 +486,7 @@ def run_kali_action(db, job: ScanJob, intent: ScanIntent, action: dict[str, Any]
         "signals": signals,
         "controls": controls,
         "chain": chain,
+        "escalate": escalate,
         "session_established": session_established,
         "endpoints_discovered": discovery_counts["endpoints_discovered"],
         "params_discovered": discovery_counts["params_discovered"],
