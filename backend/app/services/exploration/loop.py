@@ -135,6 +135,140 @@ def _emit_session_bootstrap(db, job: ScanJob, planner_round: int) -> list:
 
 HARVEST_PROBE_TOOLS = ("js-harvest-probe", "runtime-harvest-probe")
 
+# Pivot mecânico em stall: família → probe de entrada. Quando o planner LLM
+# trava (loop_detected em rodadas seguidas), a cobertura não pode depender da
+# boa vontade do modelo — o loop emite o probe da família faminta na maior
+# superfície parametrizada ainda não coberta. A admissão segue valendo
+# (dedup/escopo), então o teto é o inventário real.
+PIVOT_FAMILY_TOOL: dict[str, str] = {
+    "sqli": "nuclei-sqli",
+    "xss": "nuclei-xss",
+    "ssrf": "nuclei-ssrf",
+    "lfi": "nuclei-lfi",
+    "xxe": "nuclei-xxe",
+    "ssti": "nuclei-ssti",
+    "open_redirect": "nuclei-redirect",
+    "cors": "nuclei-cors",
+    "graphql": "nuclei-graphql",
+    "exposure": "nuclei-exposure",
+    "misconfiguration": "nuclei-misconfiguration",
+    "jwt_oauth": "nuclei-jwt",
+}
+
+_PIVOT_STATIC_EXT = (".css", ".js", ".png", ".gif", ".ico", ".jpg", ".jpeg", ".svg", ".woff", ".woff2", ".map")
+
+
+def _pivot_surface_for_family(db, scan_job_id: int, family_id: str) -> tuple[dict[str, Any], str] | None:
+    """Maior superfície parametrizada ainda não coberta pela família.
+
+    "Coberta" = já existe intent da família com action target nessa URL (sem
+    query). Retorna (surface, target) ou None quando a família já cobriu tudo.
+    """
+    from urllib.parse import parse_qsl, urlparse
+
+    from app.models.models import OffensiveEndpoint, OffensiveParameter, ScanIntent
+
+    covered: set[str] = set()
+    for row in (
+        db.query(ScanIntent)
+        .filter(ScanIntent.scan_job_id == int(scan_job_id))
+        .all()
+    ):
+        if str(getattr(row, "family_id", "") or "") != family_id:
+            continue
+        action = dict(dict(getattr(row, "intent_metadata", None) or {}).get("action") or {})
+        target = str(action.get("target") or "")
+        if target:
+            covered.add(target.split("?")[0].rstrip("/"))
+
+    endpoints = (
+        db.query(OffensiveEndpoint)
+        .filter(OffensiveEndpoint.scan_job_id == int(scan_job_id))
+        .order_by(OffensiveEndpoint.id.asc())
+        .limit(150)
+        .all()
+    )
+    for ep in endpoints:
+        url = str(getattr(ep, "url", "") or "")
+        parsed = urlparse(url)
+        if parsed.path.lower().endswith(_PIVOT_STATIC_EXT):
+            continue
+        base = url.split("?")[0].rstrip("/")
+        if not base or base in covered:
+            continue
+        param_names = [str(n) for n, _ in parse_qsl(parsed.query)][:4]
+        stored = (
+            db.query(OffensiveParameter)
+            .filter(OffensiveParameter.endpoint_id == int(ep.id))
+            .limit(4)
+            .all()
+        )
+        for p in stored:
+            name = str(getattr(p, "name", "") or "")
+            if name and name not in param_names:
+                param_names.append(name)
+        method = str(getattr(ep, "method", "GET") or "GET").upper()
+        if not param_names and method == "GET":
+            continue
+        if param_names:
+            target = base + "?" + "&".join(f"{name}=1" for name in param_names[:4])
+        else:
+            target = url
+        surface = {"url": url, "method": method}
+        if param_names:
+            surface["param"] = param_names[0]
+        return surface, target
+    return None
+
+
+def _emit_pivot_intents(db, job: ScanJob, planner_round: int, *, max_pivots: int = 2) -> list:
+    """Stall persistente ⇒ pivota mecanicamente para superfícies não cobertas.
+
+    Espelha o pivot forçado do ARTEX: quando o planner não produz trabalho novo
+    (loop_detected/heartbeat seco), o loop garante o PISO de cobertura — cada
+    família faminta ganha o probe de entrada na próxima superfície parametrizada
+    não coberta. Não fabrica progresso: se toda superfície já foi coberta,
+    retorna vazio e o finalize encerra com gap report honesto.
+    """
+    from app.models.models import ScanGoal
+
+    admitted_all: list = []
+    goals = (
+        db.query(ScanGoal)
+        .filter(ScanGoal.scan_job_id == int(job.id), ScanGoal.status == "open")
+        .all()
+    )
+    for goal in goals:
+        if len(admitted_all) >= max_pivots:
+            break
+        family_id = str(getattr(goal, "vuln_class", "") or "")
+        tool = PIVOT_FAMILY_TOOL.get(family_id)
+        if not tool:
+            continue
+        picked = _pivot_surface_for_family(db, int(job.id), family_id)
+        if not picked:
+            continue
+        surface, target = picked
+        admitted, _ = admit_intents(
+            db,
+            int(job.id),
+            [{
+                "summary": (
+                    f"pivot mecânico (stall): cobrir {family_id} com {tool} em "
+                    f"{str(target)[:120]} — superfície parametrizada ainda não testada"
+                ),
+                "family_id": family_id,
+                "goal_id": getattr(goal, "id", None),
+                "surface": surface,
+                "action": {"tool": tool, "target": target, "args": []},
+                "mechanism": f"pivot:{tool}",
+            }],
+            owner="exploration-pivot",
+            planner_round=planner_round,
+        )
+        admitted_all.extend(admitted)
+    return admitted_all
+
 
 def _emit_harvest_bootstrap(db, job: ScanJob, planner_round: int) -> list:
     """Elo de orquestração estilo ARTEX (recon → JS/API mining → vuln).
@@ -315,6 +449,12 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
     had_new_fact = facts_after is not None and facts_after != facts_before
     stall = _detect_stall(db, job, had_new_fact=had_new_fact)
 
+    pivots: list = []
+    if is_exploration_mode(job) and stall.get("pivot_forced"):
+        pivots = _emit_pivot_intents(
+            db, job, planner_round=int(round_result.get("round") or 0)
+        )
+
     settled: dict[str, Any] = {"settled": False}
     if is_exploration_mode(job):
         settled = _finalize_if_settled(db, job, stall_rounds=int(stall.get("stall_rounds") or 0))
@@ -328,6 +468,7 @@ def run_scan_tick(db, job: ScanJob) -> dict[str, Any]:
         "bootstrap_emitted": len(bootstrap),
         "session_bootstrap_emitted": len(session_bootstrap),
         "harvest_bootstrap_emitted": len(harvest_bootstrap),
+        "pivots_emitted": len(pivots),
         **stall,
         **settled,
     }

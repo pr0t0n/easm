@@ -1481,3 +1481,58 @@ def test_escalada_pos_negativo_nao_dispara_sem_parametro(monkeypatch):
         and str(dict(o.intent_metadata or {}).get("action", {}).get("tool")) == "sqlmap"
     ]
     assert escalated == []
+
+
+def test_pivot_mecanico_cobre_superficie_parametrizada_nao_testada():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep_redirect = _endpoint(id=1, url="http://t/redirect?to=x", normalized_url="http://t/redirect")
+    ep_search = _endpoint(id=2, url="http://t/rest/products/search", normalized_url="http://t/rest/products/search")
+    param = SimpleNamespace(id=1, scan_job_id=1, endpoint_id=2, name="q", location="query", sample_value="", source_tool="js-harvest-probe")
+    covered = _intent(
+        state="done",
+        family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/redirect?to=x", "args": []}},
+    )
+    goal = _goal(id=7, status="open", vuln_class="sqli")
+    db = FakeDb({
+        OffensiveEndpoint: [ep_redirect, ep_search],
+        OffensiveParameter: [param],
+        ScanIntent: [covered],
+        ScanGoal: [goal],
+    })
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=3)
+    assert len(admitted) == 1
+    action = dict(admitted[0].intent_metadata or {}).get("action", {})
+    assert action.get("tool") == "nuclei-sqli"
+    assert action.get("target") == "http://t/rest/products/search?q=1"
+    assert admitted[0].goal_id == 7
+
+
+def test_pivot_mecanico_sem_superficie_livre_retorna_vazio():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep = _endpoint(id=1, url="http://t/redirect?to=x", normalized_url="http://t/redirect")
+    covered = _intent(
+        family_id="sqli",
+        intent_metadata={"type": "kali_action", "action": {"tool": "nuclei-sqli", "target": "http://t/redirect?to=x", "args": []}},
+    )
+    goal = _goal(id=7, status="open", vuln_class="sqli")
+    db = FakeDb({OffensiveEndpoint: [ep], OffensiveParameter: [], ScanIntent: [covered], ScanGoal: [goal]})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    assert expl_loop._emit_pivot_intents(db, job, planner_round=3) == []
+
+
+def test_pivot_mecanico_ignora_goal_sem_tool_mapeada():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep = _endpoint(id=1, url="http://t/rest/products/search", normalized_url="http://t/rest/products/search")
+    param = SimpleNamespace(id=1, scan_job_id=1, endpoint_id=1, name="q", location="query", sample_value="", source_tool="x")
+    goal = _goal(id=7, status="open", vuln_class="business_logic")
+    db = FakeDb({OffensiveEndpoint: [ep], OffensiveParameter: [param], ScanIntent: [], ScanGoal: [goal]})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    assert expl_loop._emit_pivot_intents(db, job, planner_round=3) == []
