@@ -1631,3 +1631,85 @@ def test_pivot_prioriza_rota_de_api_sobre_redirect():
     target = dict(admitted[0].intent_metadata or {}).get("action", {})
     assert str(target.get("target") or "").startswith("http://t/rest/products/search?")
     assert "q=1" in str(target.get("target") or "")
+
+
+# ── visão ARTEX: knowledge lookup, técnica WSTG e skill index ─────────────────
+
+def test_parse_planner_response_knowledge_queries():
+    resp = planner.parse_planner_response(
+        '{"knowledge_queries": [{"source": "wstg", "query": "WSTG-INJT-05"}, '
+        '{"source": "cwe", "query": "89"}, {"source": "attack", "query": "T1190"}, '
+        '{"source": "wstg", "query": "extra"}]}'
+    )
+    assert resp["intents"] == []
+    assert len(resp["knowledge_queries"]) == 3  # MAX_KNOWLEDGE_QUERIES
+    assert resp["knowledge_queries"][0]["source"] == "wstg"
+    both = planner.parse_planner_response('{"intents": [{"summary": "a"}], "knowledge_queries": []}')
+    assert both["intents"] == [{"summary": "a"}]
+    assert planner.parse_planner_output('{"intents": [{"summary": "a"}]}') == [{"summary": "a"}]
+    assert planner.parse_planner_response("lixo") == {"intents": [], "knowledge_queries": []}
+
+
+def test_answer_knowledge_queries_resolve_pack_embutido():
+    answers = planner._answer_knowledge_queries([
+        {"source": "wstg", "query": "WSTG-INJT-05"},
+        {"source": "cwe", "query": "sql injection"},
+        {"source": "bogus", "query": "x"},
+    ])
+    assert answers[0]["matches"][0]["id"] == "WSTG-INJT-05"
+    assert any(m["id"] == "CWE-89" for m in answers[1]["matches"])
+    assert answers[2]["erro"] == "fonte_invalida"
+
+
+def test_system_prompt_traz_skill_index_e_regras_artex():
+    assert "sqli: SQL Injection (SQLi)" in planner.SYSTEM_PROMPT
+    assert "a skill vence" in planner.SYSTEM_PROMPT
+    assert "knowledge_queries" in planner.SYSTEM_PROMPT
+    assert "action.technique" in planner.SYSTEM_PROMPT
+
+
+def test_admission_registra_technique_conhecida_e_descarta_alucinada():
+    db = FakeDb()
+    admitted, _ = _admit(db, [{
+        "summary": "sqli metodologico", "family_id": "sqli",
+        "surface": {"url": "http://t/a?x=1", "method": "GET", "param": "x"},
+        "action": {"tool": "nuclei-sqli", "target": "http://t/a?x=1", "args": [], "technique": "wstg-injt-04"},
+    }])
+    assert len(admitted) == 1
+    action = dict(admitted[0].intent_metadata or {}).get("action", {})
+    assert action.get("technique") == "WSTG-INJT-04"  # normalizado p/ upper
+
+    admitted2, _ = _admit(FakeDb(), [{
+        "summary": "tecnica alucinada", "family_id": "sqli",
+        "surface": {"url": "http://t/b?x=1", "method": "GET", "param": "x"},
+        "action": {"tool": "nuclei-sqli", "target": "http://t/b?x=1", "args": [], "technique": "WSTG-XXXX-99"},
+    }])
+    assert len(admitted2) == 1  # tecnica desconhecida nao mata o intent
+    action2 = dict(admitted2[0].intent_metadata or {}).get("action", {})
+    assert "technique" not in action2
+
+
+def test_technique_coverage_marca_pendentes_e_exercitadas():
+    used = _intent(
+        state="done", family_id="sqli",
+        intent_metadata={"action": {"tool": "sqlmap", "target": "http://t/a?x=1", "technique": "WSTG-INJT-04"}},
+    )
+    goal = _goal(id=3, status="open", vuln_class="sqli")
+    db = FakeDb({ScanIntent: [used], ScanGoal: [goal]})
+    out = planner._technique_coverage_for_goals(db, 1)
+    assert out == [{"family": "sqli", "exercitadas": ["WSTG-INJT-04"], "pendentes": []}]
+
+    db2 = FakeDb({ScanIntent: [], ScanGoal: [goal]})
+    out2 = planner._technique_coverage_for_goals(db2, 1)
+    assert out2[0]["exercitadas"] == []
+    assert out2[0]["pendentes"] == ["WSTG-INJT-04"]
+
+
+def test_situational_inclui_tecnicas_pendentes():
+    goal = _goal(id=4, status="open", vuln_class="sqli")
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={}, status="running")
+    db = FakeDb({ScanGoal: [goal], ScanIntent: []})
+    situational = planner.build_situational(db, job)
+    assert "tecnicas_pendentes" in situational
+    fams = {item["family"] for item in situational["tecnicas_pendentes"]}
+    assert "sqli" in fams

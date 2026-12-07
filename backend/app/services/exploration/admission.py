@@ -234,7 +234,23 @@ def validate_action(db, scan_job_id: int, raw: dict[str, Any]) -> tuple[dict[str
         for a in (raw_args if isinstance(raw_args, list) else [])
         if not str(a).strip().startswith("-")
     ][:8]
-    return {"tool": tool, "target": target[:2000], "args": args}, None
+    normalized: dict[str, Any] = {"tool": tool, "target": target[:2000], "args": args}
+    # Técnica metodológica (visão ARTEX): o planner declara QUAL teste WSTG /
+    # CWE / técnica ATT&CK o intent exercita. Id inexistente no pack não mata
+    # o intent — a técnica é contabilidade de metodologia, não execução;
+    # id desconhecido simplesmente não é registrado (LLM pequeno alucina ids).
+    technique = str(action.get("technique") or "").strip().upper()
+    if technique:
+        try:
+            from app.services.security_taxonomy import lookup as taxonomy_lookup
+
+            for source in ("wstg", "cwe", "attack"):
+                if taxonomy_lookup(source, technique):
+                    normalized["technique"] = technique
+                    break
+        except Exception:  # noqa: BLE001 — taxonomia indisponível: registra como veio
+            normalized["technique"] = technique
+    return normalized, None
 
 
 def admit_intents(
