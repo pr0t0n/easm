@@ -113,6 +113,49 @@ def parse_sqlmap_tables(stdout: str) -> list[dict[str, Any]]:
     ][:_MAX_PROOFS]
 
 
+_SQLMAP_INJECTION_RE = re.compile(
+    r"Parameter:\s*(?P<param>\S+)\s*\((?P<method>[A-Z]+)\)\s*\n"
+    r"\s*Type:\s*(?P<type>.+?)\n"
+    r"\s*Title:\s*(?P<title>.+?)\n"
+    r"\s*Payload:\s*(?P<payload>.+?)(?=\n\s*\n|\n\s*Type:|\n-{3,}|\Z)",
+    re.S,
+)
+
+
+def parse_sqlmap_vulnerable(stdout: str) -> list[dict[str, Any]]:
+    """Prova de DETECÇÃO do sqlmap: 'sqlmap identified the following injection
+    point(s)' + bloco Parameter/Type/Title/Payload. O marcador 'is vulnerable'
+    sozinho basta quando o bloco estruturado não veio completo."""
+    text = str(stdout or "")
+    if "is vulnerable" not in text and "injection point(s)" not in text:
+        return []
+    proofs: list[dict[str, Any]] = []
+    for match in _SQLMAP_INJECTION_RE.finditer(text):
+        param = str(match.group("param"))[:80]
+        inj_type = str(match.group("type")).strip()[:80]
+        title = str(match.group("title")).strip()[:120]
+        payload = str(match.group("payload")).strip()[:300]
+        proofs.append({
+            "template": f"sqlmap-injection:{inj_type}",
+            "matched_at": f"{param}: {title} | payload: {payload}",
+            "severity": "high",
+            "name": f"SQLi confirmado em '{param}' ({inj_type})",
+        })
+        if len(proofs) >= _MAX_PROOFS:
+            break
+    if not proofs:
+        for m in re.finditer(r"(\w+) parameter '([^']+)' is vulnerable", text):
+            proofs.append({
+                "template": "sqlmap-injection",
+                "matched_at": f"{m.group(1)} parameter '{m.group(2)}' is vulnerable",
+                "severity": "high",
+                "name": f"SQLi confirmado em '{m.group(2)}'",
+            })
+            if len(proofs) >= _MAX_PROOFS:
+                break
+    return proofs
+
+
 def _last_json_object(stdout: str) -> dict[str, Any]:
     """Último objeto JSON de uma linha do stdout (probes emitem 1 JSON final)."""
     for raw in reversed(str(stdout or "").splitlines()):
@@ -180,6 +223,7 @@ PARSERS = {
     "dalfox_poc": parse_dalfox_poc,
     "oob_callback": parse_oob_callback,
     "sqlmap_tables": parse_sqlmap_tables,
+    "sqlmap_vulnerable": parse_sqlmap_vulnerable,
     "waf_bypass_json": parse_waf_bypass_json,
     "variant_replay_json": parse_variant_replay_json,
 }
@@ -192,7 +236,9 @@ def parser_name_for_tool(tool: str) -> str:
         return "nuclei_jsonl"
     if name.startswith("dalfox"):
         return "dalfox_poc"
-    if name in {"sqlmap", "sqlmap-schema-enum"}:
+    if name == "sqlmap":
+        return "sqlmap_vulnerable"
+    if name == "sqlmap-schema-enum":
         return "sqlmap_tables"
     if name == "interactsh-client":
         return "oob_callback"

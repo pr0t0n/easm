@@ -1536,3 +1536,36 @@ def test_pivot_mecanico_ignora_goal_sem_tool_mapeada():
     db = FakeDb({OffensiveEndpoint: [ep], OffensiveParameter: [param], ScanIntent: [], ScanGoal: [goal]})
     job = SimpleNamespace(id=1, target_query="http://t", state_data={})
     assert expl_loop._emit_pivot_intents(db, job, planner_round=3) == []
+
+
+def test_parse_sqlmap_vulnerable_extrai_injection_points():
+    from app.services.family_test_runner import PARSERS, parser_name_for_tool
+
+    stdout = """
+[21:50:30] [INFO] testing connection to the target URL
+GET parameter 'q' is vulnerable. Do you want to keep testing the others (if any)? [y/N] N
+sqlmap identified the following injection point(s) with a total of 160 HTTP(s) requests:
+---
+Parameter: q (GET)
+    Type: boolean-based blind
+    Title: AND boolean-based blind - WHERE or HAVING clause
+    Payload: q=') AND 2381=2381 AND ('buKq' LIKE 'buKq
+
+    Type: error-based
+    Title: SQLite >= 3.9 AND error-based
+    Payload: q=') AND 2666=JSON_EXTRACT('x') AND ('xCiD' LIKE 'xCiD
+---
+back-end DBMS: SQLite
+"""
+    assert parser_name_for_tool("sqlmap") == "sqlmap_vulnerable"
+    assert parser_name_for_tool("sqlmap-schema-enum") == "sqlmap_tables"
+    proofs = PARSERS["sqlmap_vulnerable"](stdout)
+    assert len(proofs) == 2
+    assert proofs[0]["template"] == "sqlmap-injection:boolean-based blind"
+    assert "2381=2381" in proofs[0]["matched_at"]
+
+
+def test_parse_sqlmap_vulnerable_sem_prova_retorna_vazio():
+    from app.services.family_test_runner import PARSERS
+
+    assert PARSERS["sqlmap_vulnerable"]("[INFO] testing connection to the target URL\n[*] ending") == []
