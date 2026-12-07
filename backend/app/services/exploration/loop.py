@@ -164,7 +164,7 @@ PIVOT_FAMILY_TOOL: dict[str, str] = {
 # últimas FAMILY_HUNGER_WINDOW rodadas do planner, a família está faminta —
 # o LLM pequeno gira nas mesmas famílias (sqli/xss) e as demais morrem sem
 # cobertura. O pivot cobre o piso; o LLM continua decidindo profundidade.
-FAMILY_HUNGER_WINDOW = 3
+FAMILY_HUNGER_WINDOW = 2
 
 _PIVOT_STATIC_EXT = (".css", ".js", ".png", ".gif", ".ico", ".jpg", ".jpeg", ".svg", ".woff", ".woff2", ".map")
 
