@@ -113,36 +113,42 @@ def parse_sqlmap_tables(stdout: str) -> list[dict[str, Any]]:
     ][:_MAX_PROOFS]
 
 
-_SQLMAP_INJECTION_RE = re.compile(
-    r"Parameter:\s*(?P<param>\S+)\s*\((?P<method>[A-Z]+)\)\s*\n"
-    r"\s*Type:\s*(?P<type>.+?)\n"
+_SQLMAP_PARAM_HEADER_RE = re.compile(r"Parameter:\s*(?P<param>\S+)\s*\((?P<method>[A-Z]+)\)")
+_SQLMAP_ENTRY_RE = re.compile(
+    r"Type:\s*(?P<type>.+?)\n"
     r"\s*Title:\s*(?P<title>.+?)\n"
-    r"\s*Payload:\s*(?P<payload>.+?)(?=\n\s*\n|\n\s*Type:|\n-{3,}|\Z)",
+    r"\s*Payload:\s*(?P<payload>.+?)(?=\n\s*(?:Type:|Parameter:|-{3,})|\Z)",
     re.S,
 )
 
 
 def parse_sqlmap_vulnerable(stdout: str) -> list[dict[str, Any]]:
     """Prova de DETECÇÃO do sqlmap: 'sqlmap identified the following injection
-    point(s)' + bloco Parameter/Type/Title/Payload. O marcador 'is vulnerable'
-    sozinho basta quando o bloco estruturado não veio completo."""
+    point(s)' + blocos Parameter/Type/Title/Payload. O sqlmap agrupa por
+    parâmetro — um header 'Parameter: q (GET)' seguido de N triplas
+    Type/Title/Payload (uma por técnica)."""
     text = str(stdout or "")
     if "is vulnerable" not in text and "injection point(s)" not in text:
         return []
     proofs: list[dict[str, Any]] = []
-    for match in _SQLMAP_INJECTION_RE.finditer(text):
-        param = str(match.group("param"))[:80]
-        inj_type = str(match.group("type")).strip()[:80]
-        title = str(match.group("title")).strip()[:120]
-        payload = str(match.group("payload")).strip()[:300]
-        proofs.append({
-            "template": f"sqlmap-injection:{inj_type}",
-            "matched_at": f"{param}: {title} | payload: {payload}",
-            "severity": "high",
-            "name": f"SQLi confirmado em '{param}' ({inj_type})",
-        })
-        if len(proofs) >= _MAX_PROOFS:
-            break
+    headers = list(_SQLMAP_PARAM_HEADER_RE.finditer(text))
+    for idx, header in enumerate(headers):
+        param = str(header.group("param"))[:80]
+        start = header.end()
+        end = headers[idx + 1].start() if idx + 1 < len(headers) else len(text)
+        segment = text[start:end]
+        for entry in _SQLMAP_ENTRY_RE.finditer(segment):
+            inj_type = str(entry.group("type")).strip()[:80]
+            title = str(entry.group("title")).strip()[:120]
+            payload = str(entry.group("payload")).strip()[:300]
+            proofs.append({
+                "template": f"sqlmap-injection:{inj_type}",
+                "matched_at": f"{param}: {title} | payload: {payload}",
+                "severity": "high",
+                "name": f"SQLi confirmado em '{param}' ({inj_type})",
+            })
+            if len(proofs) >= _MAX_PROOFS:
+                return proofs
     if not proofs:
         for m in re.finditer(r"(\w+) parameter '([^']+)' is vulnerable", text):
             proofs.append({
