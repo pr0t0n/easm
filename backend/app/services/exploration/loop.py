@@ -68,7 +68,13 @@ def _emit_recon_bootstrap(db, job: ScanJob, planner_round: int) -> list:
     )
     for existing in intents:
         metadata = dict(existing.intent_metadata or {})
-        if str(metadata.get("type") or "") == "recon_bootstrap":
+        if str(metadata.get("type") or "") != "recon_bootstrap":
+            continue
+        # Falha transitória de infra (DNS/rede do alvo) não pode matar o scan:
+        # se TODOS os bootstraps estão blocked, deixa a admissão emitir o
+        # retry (ela impõe o teto de MAX_RETRY). Qualquer outro estado
+        # (open/running/done/exhausted) mantém a idempotência.
+        if str(existing.state or "") != "blocked":
             return []
     base_url = str(job.target_query or "").strip()
     if not base_url.startswith(("http://", "https://")):

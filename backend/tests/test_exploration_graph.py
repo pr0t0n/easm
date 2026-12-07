@@ -1821,3 +1821,25 @@ def test_executor_escalada_negativo_sqlmap_para_agentic():
 
     assert ex.ESCALATE_ON_NEGATIVE["sqlmap"] == "agentic-probe"
     assert ex.ESCALATE_ON_NEGATIVE["dalfox"] == "agentic-probe"
+
+
+def test_recon_bootstrap_retenta_quando_todos_blocked():
+    from app.services.exploration import loop as expl_loop
+
+    blocked = _intent(
+        state="blocked", family_id=None,
+        surface={"url": "http://t", "method": "GET"},
+        intent_metadata={"type": "recon_bootstrap"},
+    )
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    db = FakeDb({ScanIntent: [blocked]})
+    admitted = expl_loop._emit_recon_bootstrap(db, job, planner_round=2)
+    assert len(admitted) == 1  # retry emitido (a admissão impõe o teto)
+
+    running = _intent(
+        state="running", family_id=None,
+        surface={"url": "http://t", "method": "GET"},
+        intent_metadata={"type": "recon_bootstrap"},
+    )
+    db2 = FakeDb({ScanIntent: [running]})
+    assert expl_loop._emit_recon_bootstrap(db2, job, planner_round=2) == []
