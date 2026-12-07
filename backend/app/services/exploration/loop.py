@@ -223,6 +223,7 @@ def _pivot_surface_for_family(db, scan_job_id: int, family_id: str) -> tuple[dic
         stored = (
             db.query(OffensiveParameter)
             .filter(OffensiveParameter.endpoint_id == int(ep.id))
+            .order_by(OffensiveParameter.id.asc())
             .limit(4)
             .all()
         )
