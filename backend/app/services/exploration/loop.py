@@ -199,6 +199,18 @@ def _pivot_surface_for_family(db, scan_job_id: int, family_id: str) -> tuple[dic
         .limit(150)
         .all()
     )
+
+    def _value(ep) -> int:
+        """Rotas de API (/rest/, /api/) valem mais que página estática/redirect."""
+        path = urlparse(str(getattr(ep, "url", "") or "")).path.lower()
+        score = 0
+        if "/rest/" in path or "/api/" in path:
+            score += 2
+        if "/redirect" in path:
+            score -= 1
+        return score
+
+    endpoints = sorted(endpoints, key=lambda ep: (-_value(ep), int(getattr(ep, "id", 0) or 0)))
     for ep in endpoints:
         url = str(getattr(ep, "url", "") or "")
         parsed = urlparse(url)
@@ -248,7 +260,7 @@ def _family_hungry(db, scan_job_id: int, family_id: str, current_round: int) -> 
     return latest < max(0, int(current_round) - FAMILY_HUNGER_WINDOW)
 
 
-def _emit_pivot_intents(db, job: ScanJob, planner_round: int, *, max_pivots: int = 2) -> list:
+def _emit_pivot_intents(db, job: ScanJob, planner_round: int, *, max_pivots: int = 3) -> list:
     """Stall persistente ⇒ pivota mecanicamente para superfícies não cobertas.
 
     Espelha o pivot forçado do ARTEX: quando o planner não produz trabalho novo

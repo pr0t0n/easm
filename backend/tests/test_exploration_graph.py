@@ -1611,3 +1611,23 @@ def test_pivot_familia_com_intent_antigo_volta_a_ficar_faminta():
     admitted = expl_loop._emit_pivot_intents(db, job, planner_round=10)
     assert len(admitted) == 1
     assert dict(admitted[0].intent_metadata or {}).get("action", {}).get("target") == "http://t/rest/products/search?q=1"
+
+
+def test_pivot_prioriza_rota_de_api_sobre_redirect():
+    from app.models.models import OffensiveEndpoint, OffensiveParameter
+    from app.services.exploration import loop as expl_loop
+
+    ep_redirect = _endpoint(id=1, url="http://t/redirect?to=x", normalized_url="http://t/redirect")
+    ep_search = _endpoint(id=2, url="http://t/rest/products/search", normalized_url="http://t/rest/products/search")
+    params = [
+        SimpleNamespace(id=1, scan_job_id=1, endpoint_id=1, name="to", location="query", sample_value="", source_tool="x"),
+        SimpleNamespace(id=2, scan_job_id=1, endpoint_id=2, name="q", location="query", sample_value="", source_tool="x"),
+    ]
+    goal = _goal(id=7, status="open", vuln_class="sqli")
+    db = FakeDb({OffensiveEndpoint: [ep_redirect, ep_search], OffensiveParameter: params, ScanIntent: [], ScanGoal: [goal]})
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    admitted = expl_loop._emit_pivot_intents(db, job, planner_round=5)
+    assert len(admitted) == 1
+    target = dict(admitted[0].intent_metadata or {}).get("action", {})
+    assert str(target.get("target") or "").startswith("http://t/rest/products/search?")
+    assert "q=1" in str(target.get("target") or "")
