@@ -35,6 +35,10 @@ MAX_SAME_SIGNATURE = 3
 SEMANTIC_DUP_THRESHOLD = 0.92
 SEMANTIC_WINDOW = 50
 
+# Tools executadas pelo próprio grafo (não pelo kali-runner): passam na
+# admissão sem profile Kali — a validação real delas é interna ao executor.
+EXECUTOR_LOCAL_TOOLS = {"agentic-probe"}
+
 
 def normalize_surface(surface: dict | None) -> dict[str, Any]:
     """Forma canônica da superfície-alvo de um intent."""
@@ -216,13 +220,14 @@ def validate_action(db, scan_job_id: int, raw: dict[str, Any]) -> tuple[dict[str
     target = str(action.get("target") or "").strip()
     if not tool or not target:
         return None, "action_incomplete"
-    try:
-        from app.services.kali_executor import profile_for_tool
+    if tool not in EXECUTOR_LOCAL_TOOLS:
+        try:
+            from app.services.kali_executor import profile_for_tool
 
-        if not profile_for_tool(tool):
-            return None, "unknown_tool"
-    except Exception:  # noqa: BLE001 — catálogo indisponível: fail-open
-        pass
+            if not profile_for_tool(tool):
+                return None, "unknown_tool"
+        except Exception:  # noqa: BLE001 — catálogo indisponível: fail-open
+            pass
     if not _target_in_scope(db, scan_job_id, target):
         return None, "target_out_of_scope"
     raw_args = action.get("args")

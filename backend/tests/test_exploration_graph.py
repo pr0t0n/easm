@@ -1713,3 +1713,111 @@ def test_situational_inclui_tecnicas_pendentes():
     assert "tecnicas_pendentes" in situational
     fams = {item["family"] for item in situational["tecnicas_pendentes"]}
     assert "sqli" in fams
+
+
+# ── agentic-probe: worker multi-turn (profundidade ARTEX) ─────────────────────
+
+def test_agentic_http_bloqueia_fora_de_escopo_e_payload_destrutivo():
+    from app.models.models import ScanJob
+    from app.services.exploration import agentic_probe
+
+    job_row = SimpleNamespace(id=1, target_query="http://t")
+    db = FakeDb({ScanJob: [job_row]})
+    out = agentic_probe._execute_http_request(db, 1, {"method": "GET", "url": "http://evil.example/"}, {})
+    assert out["error"] == "target_out_of_scope"
+    out = agentic_probe._execute_http_request(db, 1, {"method": "GET", "url": "http://t/a?x=1;id"}, {})
+    assert out["error"] == "guardrail:shell_metachar_na_url"
+    out = agentic_probe._execute_http_request(db, 1, {"method": "POST", "url": "http://t/a", "body": "x=1; DROP TABLE users"}, {})
+    assert out["error"] == "guardrail:payload_destrutivo"
+    out = agentic_probe._execute_http_request(db, 1, {"method": "TRACE", "url": "http://t/a"}, {})
+    assert out["error"] == "metodo_nao_permitido:TRACE"
+
+
+def test_agentic_probe_report_finding_ancorado(monkeypatch):
+    from app.services.exploration import agentic_probe
+    from app.services import findings_extractor
+
+    class _Resp:
+        status_code = 500
+        content = b"SQLite error: near"
+        text = "SQLite error: near \"'\": syntax error"
+        headers = {"Content-Type": "text/html"}
+
+    monkeypatch.setattr(agentic_probe.requests, "request", lambda *a, **k: _Resp())
+    captured = {}
+
+    def _fake_persist(db, job, raw, **kw):
+        captured["raw"] = raw
+        return 1
+
+    monkeypatch.setattr(findings_extractor, "persist_finding_dicts", _fake_persist)
+    steps = iter([
+        {"action": "http_request", "method": "GET", "url": "http://t/rest/search?q='", "expect": "erro SQL"},
+        {"action": "report_finding", "title": "SQLi em q", "severity": "critical", "cwe": "CWE-89", "turn": 1, "why": "erro SQLite com quote"},
+        {"action": "conclude", "summary": "SQLi provada por erro"},
+    ])
+    monkeypatch.setattr(agentic_probe, "_call_worker_llm", lambda situational: next(steps))
+
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    intent = _intent(intent_metadata={"action": {"tool": "agentic-probe", "target": "http://t/rest/search?q=test"}})
+    db = FakeDb()
+    result = agentic_probe.run_agentic_probe(db, job, intent)
+    assert result["status"] == "executed"
+    assert result["findings_persisted"] == 1
+    assert result["turns"] == 3
+    evidence = captured["raw"][0]["details"]["evidence"]
+    assert "status=500" in evidence and "GET" in evidence
+
+
+def test_agentic_probe_finding_sem_ancora_e_descartado(monkeypatch):
+    from app.services.exploration import agentic_probe
+    from app.services import findings_extractor
+
+    calls = []
+    monkeypatch.setattr(
+        findings_extractor, "persist_finding_dicts",
+        lambda *a, **k: calls.append(1) or 1,
+    )
+    steps = iter([
+        {"action": "report_finding", "title": "alucinado", "severity": "high", "turn": 9, "why": "sem request"},
+        {"action": "conclude", "summary": "nada provado"},
+    ])
+    monkeypatch.setattr(agentic_probe, "_call_worker_llm", lambda situational: next(steps))
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    intent = _intent(intent_metadata={"action": {"tool": "agentic-probe", "target": "http://t/a"}})
+    result = agentic_probe.run_agentic_probe(FakeDb(), job, intent)
+    assert result["findings_persisted"] == 0
+    assert not calls  # finding sem request real nunca chega ao pipeline
+
+
+def test_agentic_probe_knowledge_lookup_no_loop(monkeypatch):
+    from app.services.exploration import agentic_probe
+
+    steps = iter([
+        {"action": "knowledge_lookup", "source": "wstg", "query": "WSTG-INJT-04"},
+        {"action": "conclude", "summary": "metodologia consultada"},
+    ])
+    monkeypatch.setattr(agentic_probe, "_call_worker_llm", lambda situational: next(steps))
+    job = SimpleNamespace(id=1, target_query="http://t", state_data={})
+    intent = _intent(intent_metadata={"action": {"tool": "agentic-probe", "target": "http://t/a"}})
+    result = agentic_probe.run_agentic_probe(FakeDb(), job, intent)
+    assert "metodologia consultada" in result["conclusion"]
+
+
+def test_admission_aceita_agentic_probe_sem_profile_kali():
+    admitted, rejected = _admit(FakeDb(), [{
+        "summary": "probing manual", "family_id": "sqli",
+        "surface": {"url": "http://t/a?x=1", "method": "GET", "param": "x"},
+        "action": {"tool": "agentic-probe", "target": "http://t/a?x=1", "args": [], "technique": "WSTG-INJT-04"},
+    }])
+    assert not rejected
+    action = dict(admitted[0].intent_metadata or {}).get("action", {})
+    assert action.get("tool") == "agentic-probe"
+    assert action.get("technique") == "WSTG-INJT-04"
+
+
+def test_executor_escalada_negativo_sqlmap_para_agentic():
+    from app.services.exploration import executor as ex
+
+    assert ex.ESCALATE_ON_NEGATIVE["sqlmap"] == "agentic-probe"
+    assert ex.ESCALATE_ON_NEGATIVE["dalfox"] == "agentic-probe"

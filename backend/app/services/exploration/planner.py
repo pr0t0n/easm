@@ -107,6 +107,7 @@ PLANNER_TOOL_CATALOG: dict[str, str] = {
     "param-infer-probe": "descobre parametros obrigatorios lendo mensagens de erro 400/422",
     "waf-bypass-probe": "prova bypass de WAF/filtro por replay de variantes e truques de camada HTTP",
     "variant-replay-probe": "attack-variants: gera e replaya variantes de payload, mede status e reflexao",
+    "agentic-probe": "worker agentico multi-turn: probing HTTP manual guiado pela metodologia WSTG — le a resposta, adapta o payload e cava o sinal (a profundidade acima dos scanners)",
 }
 
 SYSTEM_PROMPT = """Voce e o planner de um pentest autonomo. Sua missao e UMA SO:

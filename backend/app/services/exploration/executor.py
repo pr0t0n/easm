@@ -54,11 +54,13 @@ DEPTH_CHAIN: dict[str, str] = {
 # não pode depender do LLM pequeno escolher escalar — ele repete o probe até
 # o loop_detected. Quando o probe termina sem prova numa superfície
 # PARAMETRIZADA, o próximo degrau é emitido mecanicamente UMA vez (a admissão
-# dedup por assinatura garante o teto). O segundo degrau (exfiltração/
-# verificação: schema-enum, browser-xss) continua proof-gated no DEPTH_CHAIN.
+# dedup por assinatura garante o teto). O degrau final é o agentic-probe:
+# probing manual multi-turn (a profundidade ARTEX) quando o scanner esgota.
 ESCALATE_ON_NEGATIVE: dict[str, str] = {
     "nuclei-sqli": "sqlmap",
     "nuclei-xss": "dalfox",
+    "sqlmap": "agentic-probe",
+    "dalfox": "agentic-probe",
 }
 
 # Probes de discovery estilo ARTEX: o resultado deles É inventário (endpoints/
@@ -153,7 +155,12 @@ def execute_intent(db, job: ScanJob, intent: ScanIntent, *, execution_context: s
             else:
                 result = run_recon_bootstrap(db, job, intent, auth_headers=headers, tag="exploration_recon_auth")
         elif action and action.get("tool") and action.get("target"):
-            result = run_kali_action(db, job, intent, action, execution_context=execution_context)
+            if str(action.get("tool")) == "agentic-probe":
+                from app.services.exploration.agentic_probe import run_agentic_probe
+
+                result = run_agentic_probe(db, job, intent)
+            else:
+                result = run_kali_action(db, job, intent, action, execution_context=execution_context)
         elif family_id:
             result = {"skipped": True, "reason": "no_action"}
         else:
