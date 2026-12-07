@@ -217,6 +217,40 @@ sem escalar para sqlmap na superfície nova (a escalada mecânica DEPTH_CHAIN s�
 dispara com prova). O elo de orquestração ARTEX está de pé; a limitação que
 resta é a capacidade do modelo local de variar/escalar frentes.
 
+### 4.5 Correções da rodada de iteração (scans #18–#22)
+
+Travar na LLM não é aceitável — três garantias mecânicas foram adicionadas:
+
+1. **Escalada pós-negativo** (`executor.py` `ESCALATE_ON_NEGATIVE`): probe leve
+   sem prova em superfície parametrizada emite o próximo degrau mecanicamente
+   (nuclei-sqli→sqlmap, nuclei-xss→dalfox). O segundo degrau (schema-enum,
+   browser-xss) continua proof-gated.
+2. **Parser de detecção do sqlmap** (`family_test_runner.py`
+   `parse_sqlmap_vulnerable`): antes, `sqlmap` mapeava para o parser de TABELAS
+   (exfiltração) — a prova de detecção ("parameter 'q' is vulnerable" + blocos
+   Type/Title/Payload, agrupados por parâmetro sem header repetido) não virava
+   finding. Descoberto no scan #19: sqlmap PROVOU a SQLi do
+   `/rest/products/search?q=` (boolean-based blind + error-based SQLite) e a
+   plataforma registrou 0 findings.
+3. **Pivot por fome de família** (`loop.py` `_emit_pivot_intents`): o detector
+   de stall media facts novos — mas a LLM girando em sqli/xss gera facts sem
+   parar e as famílias abertas morriam de fome. Agora toda família com goal
+   aberto sem intent nas últimas 3 rodadas recebe o probe de entrada na próxima
+   superfície parametrizada não coberta (máx 2/tick; admissão segue valendo).
+
+### 4.6 Scan #21 — primeira prova real de ponta a ponta
+
+```
+nuclei-sqli /rest/products/search?q= (negativo)
+  └─ escalada mecânica → sqlmap → "GET parameter 'q' is vulnerable"
+       └─ parser novo → finding #327 CRITICAL (boolean-based blind, payload)
+            └─ DEPTH_CHAIN (proof-gated) → sqlmap-schema-enum
+                 └─ tabelas enumeradas (Addresses…) → findings #328/#329 CRITICAL
+```
+
+4 findings (3 critical + 1 info), goals **sqli** e **xss** provados (met),
+jwt_oauth fechado, e a UI passou a mostrar os contadores corretos.
+
 ---
 
 ## 5. Falhas encontradas no teste e correções aplicadas
@@ -281,3 +315,32 @@ docker exec scriptkiddo_postgres psql -U scriptkiddo -d scriptkiddo \
   -c "select detail from scan_planner_events where scan_job_id=<id>
       and kind='planner_round' order by id desc;"
 ```
+
+## 7. Scan #25 — reprodução da cadeia completa (fome=2 + priorização de API)
+
+Configuração: fome de família 3→2 e pivô priorizando rotas `/rest/`/`/api/` (commit anterior). Cadeia observada nos intents 218–246:
+
+1. recon → httpx → **harvest bootstrap mecânico** (js-harvest + runtime-harvest) — 32 endpoints;
+2. self-register-probe (auth_bypass) — sessão descartável estabelecida;
+3. nuclei-sqli na raiz → negativo → **escalada mecânica para sqlmap** (`ESCALATE_ON_NEGATIVE`);
+4. **pivô por fome** levou a família sqli a `/rest/products/search?q=` (rota de API priorizada sobre `/rest/continue-code*`);
+5. nuclei-sqli no search → negativo → sqlmap → **`GET parameter 'q' is vulnerable` (boolean-blind + error-based, SQLite)** → finding #331 **critical**;
+6. `sqlmap-schema-enum` emitido pela DEPTH_CHAIN — executou, mas o container juice-shop havia **perdido o endpoint da rede `easm_default`** (mesmo modo de falha do scan #23 — Docker Desktop derruba a conexão após restarts/sleep do host): sqlmap abortou com `host 'juice-shop' does not exist`. Rede restaurada (`docker restart juice-shop`) e a enumeração foi re-executada manualmente com o mesmo profile: **tabelas enumeradas** (Users, Products, Orders, BasketItems, CreditCards, Captchas, Challenges, Complaints, Deliveries, Feedbacks, Hints, ImageCaptchas, Memories, Passkeys, PrivacyRequests, Quantities, Recycles, SecurityAnswers, SecurityQuestions, Wallets, sqlite_sequence) — a prova da cadeia SQLi → Database Exfiltration reproduzida pela segunda vez.
+
+Estado final: `completed_with_gaps`, 1 finding critical persistido e visível na UI (contadores de achados funcionando após a correção do parser sqlmap + I/O iCloud).
+
+Lição operacional: **sempre verificar `docker inspect juice-shop --format '{{json .NetworkSettings.Networks}}'` antes do scan** — EndpointID vazio = container desconectado; `docker restart juice-shop` resolve.
+
+## 8. Fluxo híbrido ARTEX (commit 947a2c7)
+
+Análise do código do ARTEX (clone local): ele **não executa testes por catálogo** — o worker LLM recebe Bash livre num container isolado e decide os comandos com (a) conhecimento do modelo, (b) `knowledge_lookup` (pack ATT&CK/CWE/WSTG embutido no binário, consulta interativa por id/keyword) e (c) skills em SKILL.md desbloqueáveis sob demanda. A segurança está no harness (argv-prefix interception, proxy MITM gravador, budgets) — modelo **LLM-centric**, que exige LLM forte.
+
+A mistura implementada mantém nossa execução determinística (perfis do kali-runner — é o que permite rodar com 7b local, provado nos scans #21/#25) e adota as partes superiores do ARTEX:
+
+1. **knowledge_lookup interativo** — o planner pode responder `{"knowledge_queries": [{"source": "wstg|cwe|attack", "query": "..."}]}` (máx 3); a plataforma consulta o pack embutido (`security_taxonomy.search`) e repete a chamada LLM na mesma rodada com `knowledge_respostas` no situational. É a consulta "tool" do ARTEX adaptada ao nosso planner one-shot.
+2. **Intents dirigidos pela metodologia** — `action.technique` (id WSTG/CWE/ATT&CK) validado contra o pack na admission e persistido no metadata do intent. Id alucinado não mata o intent (técnica é contabilidade, não execução).
+3. **Coverage ledger por técnica** — o situational ganha `tecnicas_pendentes`: por família com goal aberto, quais testes WSTG já foram exercitados e quais faltam (equivalente ao `coverage_ledger` que o ARTEX modelou do Strix `strix/report/coverage.py`). "Testei a família" vira "cobri a metodologia da família".
+4. **Skill index no system prompt** — lição empírica do ARTEX (`agent/deferred.go`): com as skills só numa tool, o modelo chamou Skill zero vezes em 485 chamadas; o índice no prompt resolve. Nosso índice é derivado do catálogo de famílias em código (sem I/O de filesystem).
+5. Limpeza: removida `_taxonomy_for_goals` duplicada (dead code).
+
+Testes: 6 novos em `test_exploration_graph.py` (99 passed na suíte do grafo; 28 passed em family_test_runner + security_taxonomy).
